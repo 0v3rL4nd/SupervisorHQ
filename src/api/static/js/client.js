@@ -1,68 +1,160 @@
 import { apiFetch } from './api.js';
+import { gestisciSessioneScaduta } from './main.js';
+
+let memoriaSoluzioni = [];
+
+function pulisciStatoClientiInMemoria() {
+    memoriaSoluzioni = [];
+}
+
+function isUnauthorizedError(err) {
+    return err?.message === 'UNAUTHORIZED' || err?.message === 'AUTH_REQUIRED';
+}
+
+function handleClientError(err, fallbackFn = null) {
+    if (isUnauthorizedError(err)) {
+        pulisciStatoClientiInMemoria();
+        gestisciSessioneScaduta();
+        return true;
+    }
+    if (typeof fallbackFn === 'function') {
+        fallbackFn(err);
+    }
+    return false;
+}
 
 export async function caricaCatalogoClienti() {
     const grid = document.getElementById('grid_soluzioni_client');
+    if (!grid) return;
+
     grid.innerHTML = '';
+
     try {
-        const res = await apiFetch('/api/v1/soluzioni');
-        (res.dati || []).forEach(s => {
-            const card = document.createElement('div');
-            card.className = 'glass soluzione-card';
+        const res = await apiFetch('/api/v1/soluzioni', {}, false);
+        memoriaSoluzioni = res.dati || [];
+
+        if (!memoriaSoluzioni.length) {
+            const empty = document.createElement('p');
+            empty.className = 'table-empty';
+            empty.textContent = 'Nessuna soluzione disponibile al momento.';
+            grid.appendChild(empty);
+            return;
+        }
+
+        memoriaSoluzioni.forEach(sol => {
+            const card = document.createElement('article');
+            card.className = 'solution-card';
 
             const top = document.createElement('div');
-            const h3 = document.createElement('h3');
-            h3.textContent = `${s.icona || '🚀'} ${s.titolo}`;
-            const p = document.createElement('p');
-            p.style.cssText = 'color: var(--text-muted); font-size: 0.88rem; margin-top: 6px;';
-            p.textContent = s.descrizione;
-            top.append(h3, p);
 
-            const bottom = document.createElement('div');
-            bottom.style.cssText = 'display:flex; justify-content:space-between; align-items:center; margin-top:8px;';
+            const title = document.createElement('h3');
+            title.className = 'solution-card-title';
+            title.textContent = sol.icona ? `${sol.icona} · ${sol.titolo}` : sol.titolo;
+
+            const desc = document.createElement('p');
+            desc.className = 'solution-card-desc';
+            desc.textContent = sol.descrizione || '';
+
+            top.append(title, desc);
+
+            const footer = document.createElement('div');
+            footer.className = 'solution-card-footer';
+
             const price = document.createElement('span');
-            price.className = 'soluzione-price';
-            price.textContent = s.prezzo;
+            price.className = 'solution-price';
+            price.textContent = sol.prezzo || '';
 
-            const btn = document.createElement('button');
-            btn.className = 'btn btn-sm';
-            btn.textContent = 'Richiedi';
-            btn.onclick = () => {
-                document.getElementById('client_testo').value = s.prompt_precompilato || `Vorrei informazioni su ${s.titolo}`;
-                document.getElementById('client_testo').focus();
+            const btnUse = document.createElement('button');
+            btnUse.type = 'button';
+            btnUse.className = 'btn btn-sm';
+            btnUse.textContent = 'Usa richiesta';
+            btnUse.onclick = () => {
+                const textarea = document.getElementById('client_testo');
+                if (textarea && sol.prompt_precompilato) {
+                    textarea.value = sol.prompt_precompilato;
+                    textarea.focus();
+                    textarea.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                }
             };
 
-            bottom.append(price, btn);
-            card.append(top, bottom);
+            footer.append(price, btnUse);
+            card.append(top, footer);
             grid.appendChild(card);
         });
-    } catch (e) {
-        grid.textContent = 'Impossibile caricare il catalogo.';
+    } catch (err) {
+        if (handleClientError(err)) return;
+        const errEl = document.createElement('p');
+        errEl.className = 'text-err';
+        errEl.textContent = `Errore caricamento catalogo: ${err.message}`;
+        grid.appendChild(errEl);
     }
 }
 
 export async function inviaPraticaCliente() {
-    const mittente = document.getElementById('client_email').value.trim();
-    const testo_email = document.getElementById('client_testo').value.trim();
-    const box = document.getElementById('client_esito');
+    const emailInput = document.getElementById('client_email');
+    const testoInput = document.getElementById('client_testo');
     const btn = document.getElementById('btn_invia_pratica');
+    const esitoBox = document.getElementById('client_esito');
 
-    if (!mittente || !testo_email) return alert('Inserisci email e testo della richiesta.');
+    const mittente = (emailInput?.value || '').trim();
+    const testo_email = (testoInput?.value || '').trim();
 
-    btn.disabled = true;
-    btn.textContent = '⏳ Elaborazione AI...';
-    box.classList.remove('hidden');
-    box.textContent = 'Il Supervisore AI sta smistando la tua pratica...';
+    if (!mittente || !testo_email) {
+        if (esitoBox) {
+            esitoBox.className = 'msg msg-ai client-result-box text-err';
+            esitoBox.classList.remove('hidden');
+            esitoBox.textContent = 'Inserisci sia la tua email che la descrizione della richiesta.';
+        }
+        return;
+    }
+
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Invio in corso...';
+    }
+
+    if (esitoBox) {
+        esitoBox.className = 'msg msg-ai client-result-box';
+        esitoBox.classList.remove('hidden');
+        esitoBox.textContent = 'Elaborazione della richiesta in corso...';
+    }
 
     try {
-        const res = await apiFetch('/api/v1/pratiche/nuova', {
-            method: 'POST',
-            body: JSON.stringify({ mittente, testo_email })
-        });
-        box.textContent = `[Reparto: ${res.reparto_lavorazione}]\n\n${res.risposta_inviata}`;
-    } catch (e) {
-        box.textContent = `Errore: ${e.message}`;
+        const res = await apiFetch(
+            '/api/v1/pratiche/nuova',
+            {
+                method: 'POST',
+                body: JSON.stringify({ mittente, testo_email }),
+            },
+            false
+        );
+
+        if (esitoBox) {
+            esitoBox.innerHTML = '';
+            esitoBox.className = 'msg msg-ai client-result-box';
+
+            const meta = document.createElement('div');
+            meta.className = 'client-result-meta';
+            meta.textContent = `Stato: ${res.status || 'COMPLETATA'} · Reparto: ${res.reparto_lavorazione || 'Autonomo'}`;
+
+            const body = document.createElement('div');
+            body.className = 'draft-text';
+            body.textContent = res.risposta_inviata || '';
+
+            esitoBox.append(meta, body);
+        }
+
+        if (testoInput) testoInput.value = '';
+    } catch (err) {
+        if (handleClientError(err)) return;
+        if (esitoBox) {
+            esitoBox.className = 'msg msg-ai client-result-box text-err';
+            esitoBox.textContent = `Errore invio richiesta: ${err.message}`;
+        }
     } finally {
-        btn.disabled = false;
-        btn.textContent = 'Invia Richiesta';
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'Invia Richiesta';
+        }
     }
 }
