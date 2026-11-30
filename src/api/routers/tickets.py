@@ -1,3 +1,4 @@
+import re
 import traceback
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -33,24 +34,68 @@ from src.tools.ticket_tools import (
 from src.workflow.blackboard import registra_flusso_su_blackboard
 
 router = APIRouter(prefix="/api/v1/amministrazione/ticket", tags=["Ticket Assistenza Tecnica"])
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+
+def _employee_emails_set() -> set[str]:
+    try:
+        return {
+            str(d.get("email_aziendale") or "").strip().lower()
+            for d in lista_dipendenti()
+            if d.get("email_aziendale")
+        }
+    except Exception:
+        return set()
+
+
+def _is_internal_corporate_domain(email: str) -> bool:
+    em = (email or "").strip().lower()
+    if not em or "@" not in em:
+        return True
+    return any(em.endswith(dom) for dom in INTERNAL_EMAIL_DOMAINS)
 
 
 def _is_internal_operator_email(email: str) -> bool:
     """Return True if `email` belongs to an internal employee or internal company domain."""
     em = (email or "").strip().lower()
-    if not em or "@" not in em:
+    if _is_internal_corporate_domain(em):
         return True
-    if any(em.endswith(dom) for dom in INTERNAL_EMAIL_DOMAINS):
-        return True
-    try:
-        emp_emails = {
-            str(d.get("email_aziendale") or "").strip().lower()
-            for d in lista_dipendenti()
-            if d.get("email_aziendale")
-        }
-        return em in emp_emails
-    except Exception:
-        return False
+    return em in _employee_emails_set()
+
+
+def _estrai_email_cliente_esterna(testo: str, exclude_emails: set[str] | None = None) -> str | None:
+    """Extract the first non-internal, non-operator email mentioned inside a ticket description."""
+    excluded = (exclude_emails or set()) | _employee_emails_set()
+    for match in _EMAIL_RE.findall(testo or ""):
+        cand = match.strip().lower()
+        if not _is_internal_corporate_domain(cand) and cand not in excluded:
+            return cand
+    return None
+
+
+def _risolvi_email_cliente_ticket(ticket: dict, *, persist: bool = True) -> tuple[str, bool]:
+    """
+    Ensure a ticket points to the real customer email.
+    If `ticket['email_cliente']` is missing or belongs to an internal operator while
+    `ticket['problema']` explicitly names an external customer email, resolve and heal it automatically.
+    Returns `(resolved_email, was_auto_resolved)`.
+    """
+    current = str(ticket.get("email_cliente") or "").strip().lower()
+    if not _is_internal_operator_email(current):
+        return current, False
+
+    extracted = _estrai_email_cliente_esterna(str(ticket.get("problema") or ""), exclude_emails={current})
+    if extracted:
+        codice = str(ticket.get("codice_ticket") or "").strip()
+        if persist and codice:
+            try:
+                aggiorna_ticket(codice, email_cliente=extracted)
+            except Exception:
+                pass
+        ticket["email_cliente"] = extracted
+        return extracted, True
+
+    return current, False
 
 
 @router.get("")
@@ -58,7 +103,10 @@ def get_ticket_admin(
     user: CurrentUser = Depends(require_department("Assistenza Tecnica")),
 ):
     try:
-        return {"status": "ok", "dati": lista_tutti_ticket()}
+        tickets = lista_tutti_ticket()
+        for t in tickets:
+            _risolvi_email_cliente_ticket(t, persist=True)
+        return {"status": "ok", "dati": tickets}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Errore DB ticket: {str(e)}")
 
@@ -135,13 +183,14 @@ def api_proponi_risoluzione_ticket(
     if not ticket:
         raise HTTPException(status_code=404, detail=f"Ticket {codice_ticket} non trovato.")
     try:
-        contesto_crm = ottieni_contesto_crm_cliente(ticket.get("email_cliente", ""))
+        resolved_email, auto_fixed = _risolvi_email_cliente_ticket(ticket, persist=True)
+        contesto_crm = ottieni_contesto_crm_cliente(resolved_email)
         bozza = genera_bozza_risoluzione_ticket(ticket)
 
         passaggi = [
             {
                 "agente": "AGENTE_SUPPORTO",
-                "obiettivo": f"Analisi tecnica ticket {codice_ticket} ({ticket.get('email_cliente')})",
+                "obiettivo": f"Analisi tecnica ticket {codice_ticket} ({resolved_email})",
                 "esito": bozza.get("diagnosi_tecnica") or bozza.get("risposta_cliente") or "Bozza tecnica generata.",
                 "dati": {
                     "codice_ticket": codice_ticket,
@@ -192,6 +241,8 @@ def api_proponi_risoluzione_ticket(
         if isinstance(bozza, dict):
             bozza["blackboard_task_id"] = snap["task_id"]
             bozza["delegation_chain"] = snap["delegation_chain"]
+            bozza["email_destinatario_risolta"] = resolved_email
+            bozza["email_auto_corretta"] = auto_fixed
 
         return {
             "status": "ok",
@@ -238,9 +289,25 @@ def api_committa_risoluzione_ticket(
             if req.email_destinatario
             else str(ticket.get("email_cliente") or "").strip().lower()
         )
+        auto_corrected_note = ""
+        if _is_internal_operator_email(destinatario):
+            # Automatically resolve the real external customer email from the ticket text if present
+            extracted = _estrai_email_cliente_esterna(
+                str(ticket.get("problema") or ""),
+                exclude_emails={destinatario},
+            )
+            if extracted:
+                destinatario = extracted
+                aggiorna_ticket(codice_ticket, email_cliente=destinatario)
+                auto_corrected_note = f" (destinatario cliente rilevato automaticamente: {destinatario})"
+
         esito_email = "Nessuna email inviata."
         if req.invia_email_cliente and req.risposta_cliente.strip():
-            if _is_internal_operator_email(destinatario):
+            # Strictly block internal corporate/placeholder addresses; if an operator reused their own external
+            # personal email (e.g. Gmail) on a self-test ticket with no other client mentioned, allow explicit override.
+            if _is_internal_corporate_domain(destinatario) or (
+                _is_internal_operator_email(destinatario) and not req.email_destinatario
+            ):
                 raise HTTPException(
                     status_code=400,
                     detail=(
@@ -248,7 +315,7 @@ def api_committa_risoluzione_ticket(
                         "e non del cliente. Correggi il destinatario prima di inviare la risposta."
                     ),
                 )
-            if req.email_destinatario and destinatario != str(ticket.get("email_cliente") or "").strip().lower():
+            if destinatario != str(ticket.get("email_cliente") or "").strip().lower():
                 aggiorna_ticket(codice_ticket, email_cliente=destinatario)
             esito_email = invia_email(
                 destinatario=destinatario,
@@ -283,7 +350,8 @@ def api_committa_risoluzione_ticket(
 
         return {
             "status": "ok",
-            "messaggio": f"Ticket {codice_ticket} aggiornato a {req.nuovo_stato.upper()}. {esito_email}",
+            "messaggio": f"Ticket {codice_ticket} aggiornato a {req.nuovo_stato.upper()}.{auto_corrected_note} {esito_email}",
+            "destinatario_usato": destinatario,
             "task_id": snap["task_id"],
             "delegation_chain": snap["delegation_chain"],
         }

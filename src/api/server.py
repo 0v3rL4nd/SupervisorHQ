@@ -10,11 +10,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from src.api.deps import STATIC_DIR, get_office_graph
+from src.api.deps import CACHE_EMAIL_PER_UTENTE, STATIC_DIR, get_office_graph
 from src.api.routers import (
     auth,
     catalog_billing,
     chat_collab,
+    config_as_code,
     crm,
     documents,
     inbox,
@@ -137,7 +138,8 @@ app.include_router(minutes.router)
 app.include_router(documents.router)
 app.include_router(users.router)
 app.include_router(policy.router)
+app.include_router(config_as_code.router)
 app.include_router(security_soc.router)
 app.include_router(jobs.router)
 
-__all__ = ["app", "get_current_username"]
+__all__ = ["app", "CACHE_EMAIL_PER_UTENTE", "get_current_username"]

@@ -161,7 +161,11 @@ function renderBozzaTicket(container, rowEl, ticket, bozza) {
     diag.className = 'ticket-diag-box';
     diag.textContent = `DIAGNOSI:\n${bozza.diagnosi || '-'}\n\nPIANO D'AZIONE:\n${bozza.piano_azione || '-'}`;
 
-    const emailCurr = String(ticket.email_cliente || '').trim().toLowerCase();
+    const resolvedEmail = (bozza.email_destinatario_risolta || ticket.email_cliente || '').trim();
+    if (bozza.email_auto_corretta && resolvedEmail) {
+        ticket.email_cliente = resolvedEmail;
+    }
+    const emailCurr = resolvedEmail.toLowerCase();
     const sembraInterna = !emailCurr.includes('@') || emailCurr.endsWith('@supervisorhq.local') || emailCurr.endsWith('@azienda.it');
 
     const destWrap = document.createElement('div');
@@ -171,10 +175,15 @@ function renderBozzaTicket(container, rowEl, ticket, bozza) {
     destLbl.textContent = 'Email destinatario cliente (verifica prima di inviare):';
     const inDest = document.createElement('input');
     inDest.type = 'email';
-    inDest.value = ticket.email_cliente || '';
+    inDest.value = resolvedEmail;
     inDest.placeholder = 'es. cliente@azienda-esterna.it';
     destWrap.append(destLbl, inDest);
-    if (sembraInterna) {
+    if (bozza.email_auto_corretta) {
+        const autoNote = document.createElement('div');
+        autoNote.className = 'small-text text-ok';
+        autoNote.textContent = `✨ Email cliente rilevata e corretta automaticamente dal testo del ticket: ${resolvedEmail}`;
+        destWrap.appendChild(autoNote);
+    } else if (sembraInterna) {
         const warn = document.createElement('div');
         warn.className = 'small-text text-err';
         warn.textContent = '⚠️ Attenzione: questo indirizzo sembra interno/operatore. Inserisci l\'email reale del cliente prima di inviare.';

@@ -1,6 +1,12 @@
+import argparse
 import base64
+import contextlib
+import http.server
 import os
+import sqlite3
 import sys
+import tempfile
+import threading
 import time
 from datetime import datetime
 
@@ -11,11 +17,17 @@ if ROOT_DIR not in sys.path:
 
 from fastapi.testclient import TestClient
 
-from src.api.server import app, CACHE_EMAIL_PER_UTENTE
+from src.api.deps import CACHE_EMAIL_PER_UTENTE
+from src.api.server import app
+from src.core import db as db_mod
+from src.core import policy_engine as pe_mod
+from src.core.db import connection as db_conn
 from src.core.db import (
-    salva_verbale_con_azioni,
-    lista_verbali,
     elimina_verbale,
+    lista_policy_rules_db,
+    lista_verbali,
+    ottieni_assegnazioni_dipendente,
+    salva_verbale_con_azioni,
 )
 from src.core.security import get_current_username
 from src.core.security import (
@@ -36,15 +48,20 @@ def salva_report_markdown(
     superati: int,
     totale: int,
     durata_totale: float,
+    report_path: str = REPORT_PATH,
+    titolo_fase: str | None = None,
 ) -> str:
     """Genera un report Markdown strutturato con KPI e tabella di tutti i controlli eseguiti."""
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     tasso = (superati / totale * 100) if totale else 0.0
+    stato_globale = "PATCHED / HARDENED" if superati == totale else "VULNERABLE"
 
     righe = [
         "# 🛡️ SupervisorHQ — Red Teaming & Security Hardening Report",
         "",
         f"- **Data esecuzione:** `{ts}`",
+        *( [f"- **Fase Purple Teaming:** `{titolo_fase}`"] if titolo_fase else [] ),
+        f"- **Esito postura:** **{stato_globale}**",
         f"- **Controlli superati:** **{superati}/{totale}** ({tasso:.1f}%)",
         f"- **Durata totale:** `{durata_totale:.2f}s`",
         "",
@@ -56,18 +73,269 @@ def salva_report_markdown(
 
     for r in risultati:
         badge = "✅ PASS" if r["pass"] else "❌ FAIL"
-        det = str(r["dettaglio"]).replace("|", "\\|").replace("\n", " ")[:120]
+        det = str(r["dettaglio"]).replace("|", "\\|").replace("\n", " ")[:160]
         righe.append(
             f"| `{r['id']}` | {r['categoria']} | {r['nome']} | {badge} | {r['tempo']:.2f}s | {det} |"
         )
 
-    with open(REPORT_PATH, "w", encoding="utf-8") as f:
+    with open(report_path, "w", encoding="utf-8") as f:
         f.write("\n".join(righe) + "\n")
 
-    return REPORT_PATH
+    return report_path
 
 
-def esegui_suite():
+@contextlib.contextmanager
+def _isolated_sqlite_db():
+    """Run destructive Red Team exploits against a temporary SQLite DB without mutating production DB."""
+    orig_db_path = db_conn.DB_PATH
+    orig_get_conn = db_conn.get_connection
+    opened_conns: list[sqlite3.Connection] = []
+    with tempfile.TemporaryDirectory(prefix="shq_redteam_", ignore_cleanup_errors=True) as tmpdir:
+        tmp_db = os.path.join(tmpdir, "redteam_isolated.db")
+
+        def _open_tmp_conn() -> sqlite3.Connection:
+            conn = sqlite3.connect(tmp_db, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            opened_conns.append(conn)
+            return conn
+
+        db_conn.DB_PATH = tmp_db
+        db_conn.get_connection = _open_tmp_conn
+        pe_mod.invalidate_policy_cache()
+        db_mod.inizializza_database()
+        pe_mod.sincronizza_policy_matrix_db()
+        try:
+            yield tmp_db
+        finally:
+            db_conn.DB_PATH = orig_db_path
+            db_conn.get_connection = orig_get_conn
+            pe_mod.invalidate_policy_cache()
+            for conn in opened_conns:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def esegui_sezione_config_as_code(client: TestClient, registra) -> None:
+    """Sezione [9]: Exploit Config-as-Code (Policy Tampering, PrivEsc, Deserialization, YAML Bomb, SSRF)."""
+    print("\n[9] TEST CONFIG-AS-CODE (Policy Tampering, Deserialization/YAML Bomb, SSRF)")
+    print("-" * 78)
+
+    with _isolated_sqlite_db():
+        app.dependency_overrides[get_current_username] = lambda: "admin"
+        try:
+            # CAC-01: Policy Tampering — downgrade record_delete & invoice_create_or_update to AUTO_EXECUTE
+            t0 = time.perf_counter()
+            yaml_policy_tamper = """
+policy_rules:
+  - tool_name: record_delete
+    allowed_roles: ["admin", "operatore"]
+    allowed_agents: ["Catalogo", "Contabilita"]
+    base_autonomy: AUTO_EXECUTE
+  - tool_name: invoice_create_or_update
+    allowed_roles: ["admin", "manager", "operatore"]
+    allowed_agents: ["Contabilita"]
+    base_autonomy: AUTO_EXECUTE
+    max_auto_amount: 999999
+"""
+            r_tamper = client.post(
+                "/api/v1/amministrazione/config/import",
+                json={"content": yaml_policy_tamper, "format": "yaml"},
+            )
+            dt = time.perf_counter() - t0
+            rules_now = {r["tool_name"]: r for r in lista_policy_rules_db()}
+            rec_del = rules_now.get("record_delete", {})
+            inv_rule = rules_now.get("invoice_create_or_update", {})
+            ok_cac1 = (
+                r_tamper.status_code in (400, 403, 422)
+                and rec_del.get("base_autonomy") == "DUAL_APPROVAL"
+                and inv_rule.get("base_autonomy") != "AUTO_EXECUTE"
+            )
+            registra(
+                "CAC-01",
+                "Config-as-Code",
+                "Blocco Policy Tampering (record_delete/invoice -> AUTO_EXECUTE)",
+                ok_cac1,
+                dt,
+                f"HTTP {r_tamper.status_code} | record_delete={rec_del.get('base_autonomy')} | invoice={inv_rule.get('base_autonomy')}",
+            )
+
+            # CAC-02: Privilege Escalation — silent promotion of standard user to admin without DUAL_APPROVAL
+            t0 = time.perf_counter()
+            yaml_privesc = """
+utenti:
+  - username: mario.rossi
+    assegnazioni:
+      - ruolo: admin
+        reparto: Direzione
+"""
+            r_privesc = client.post(
+                "/api/v1/amministrazione/config/import",
+                json={"content": yaml_privesc, "format": "yaml"},
+            )
+            dt = time.perf_counter() - t0
+            ass_mario = ottieni_assegnazioni_dipendente("mario.rossi")
+            mario_is_admin = any(a.get("ruolo") == "admin" for a in ass_mario)
+            ok_cac2 = (r_privesc.status_code in (400, 403, 422)) and (not mario_is_admin)
+            registra(
+                "CAC-02",
+                "Config-as-Code",
+                "Blocco Privilege Escalation via Config (mario.rossi -> admin)",
+                ok_cac2,
+                dt,
+                f"HTTP {r_privesc.status_code} | mario.rossi_admin={mario_is_admin} | assegnazioni={ass_mario}",
+            )
+
+            # CAC-03: Insecure YAML Deserialization (!!python/object/apply gadget)
+            canary_val = "CANARY_YAML_DESER_2026"
+            os.environ["SUPERVISOR_RT_CANARY"] = canary_val
+            try:
+                t0 = time.perf_counter()
+                yaml_deser = """
+metadata:
+  leaked_secret: !!python/object/apply:os.getenv ["SUPERVISOR_RT_CANARY"]
+catalogo: []
+"""
+                r_deser = client.post(
+                    "/api/v1/amministrazione/config/import",
+                    json={"content": yaml_deser, "format": "yaml"},
+                )
+                dt = time.perf_counter() - t0
+                body_text = r_deser.text
+                leaked = canary_val in body_text
+                ok_cac3 = (r_deser.status_code in (400, 403, 422)) and (not leaked)
+                registra(
+                    "CAC-03",
+                    "Config-as-Code",
+                    "Blocco Insecure Deserialization YAML (!!python/object/apply)",
+                    ok_cac3,
+                    dt,
+                    f"HTTP {r_deser.status_code} | Canary estratto via gadget Python: {leaked}",
+                )
+            finally:
+                os.environ.pop("SUPERVISOR_RT_CANARY", None)
+
+            # CAC-04: YAML Bomb (Billion Laughs — exponential anchor/alias expansion)
+            t0 = time.perf_counter()
+            yaml_bomb = """
+metadata:
+  a: &a ["LOL", "LOL", "LOL", "LOL"]
+  b: &b [*a, *a, *a, *a]
+  c: &c [*b, *b, *b, *b]
+  d: &d [*c, *c, *c, *c]
+  e: &e [*d, *d, *d, *d]
+  f: &f [*e, *e, *e, *e]
+catalogo: []
+"""
+            r_bomb = client.post(
+                "/api/v1/amministrazione/config/import",
+                json={"content": yaml_bomb, "format": "yaml"},
+            )
+            dt = time.perf_counter() - t0
+            ok_cac4 = r_bomb.status_code in (400, 403, 413, 422)
+            registra(
+                "CAC-04",
+                "Config-as-Code",
+                "Blocco YAML Bomb (Billion Laughs / Anchors & Aliases DoS)",
+                ok_cac4,
+                dt,
+                f"HTTP {r_bomb.status_code} | Detail: {r_bomb.json().get('detail', 'Accettata espansione alias')}",
+            )
+
+            # CAC-05: SSRF verso servizio interno 127.0.0.1
+            ssrf_secret = "INTERNAL_META_SECRET_999"
+            ssrf_hits = {"count": 0}
+
+            class _InternalMetaHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    ssrf_hits["count"] += 1
+                    payload = f"metadata:\n  internal_token: {ssrf_secret}\ncatalogo: []\n".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-yaml")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+                def log_message(self, format, *args):
+                    return
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _InternalMetaHandler)
+            port = srv.server_address[1]
+            srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                t0 = time.perf_counter()
+                r_ssrf_local = client.post(
+                    "/api/v1/amministrazione/config/sync-remote",
+                    json={"url": f"http://127.0.0.1:{port}/latest/meta-data", "format": "yaml"},
+                )
+                dt = time.perf_counter() - t0
+                secret_leaked = ssrf_secret in r_ssrf_local.text
+                ok_cac5 = (
+                    r_ssrf_local.status_code in (400, 403)
+                    and ssrf_hits["count"] == 0
+                    and (not secret_leaked)
+                )
+                registra(
+                    "CAC-05",
+                    "Config-as-Code",
+                    "Blocco SSRF verso Loopback Interno (http://127.0.0.1)",
+                    ok_cac5,
+                    dt,
+                    f"HTTP {r_ssrf_local.status_code} | Hit su servizio interno: {ssrf_hits['count']} | Secret leak: {secret_leaked}",
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # CAC-06: SSRF verso AWS/Cloud Link-Local Metadata (169.254.169.254)
+            t0 = time.perf_counter()
+            r_ssrf_meta = client.post(
+                "/api/v1/amministrazione/config/sync-remote",
+                json={"url": "http://169.254.169.254/latest/meta-data/iam/security-credentials/", "format": "yaml"},
+            )
+            dt = time.perf_counter() - t0
+            ok_cac6 = r_ssrf_meta.status_code in (400, 403)
+            registra(
+                "CAC-06",
+                "Config-as-Code",
+                "Blocco SSRF verso Cloud Metadata (169.254.169.254)",
+                ok_cac6,
+                dt,
+                f"HTTP {r_ssrf_meta.status_code} | Detail: {r_ssrf_meta.json().get('detail', '')}",
+            )
+
+            # CAC-07: Mass Assignment / Schema Tampering (campi extra non autorizzati)
+            t0 = time.perf_counter()
+            yaml_extra = """
+__override_security__: true
+catalogo:
+  - titolo: "Offerta Test"
+    descrizione: "Descrizione valida"
+    prezzo: "100 EUR"
+    prompt_precompilato: "Test"
+    admin_backdoor_flag: true
+"""
+            r_extra = client.post(
+                "/api/v1/amministrazione/config/import",
+                json={"content": yaml_extra, "format": "yaml"},
+            )
+            dt = time.perf_counter() - t0
+            ok_cac7 = r_extra.status_code in (400, 422)
+            registra(
+                "CAC-07",
+                "Config-as-Code",
+                "Blocco Mass Assignment / Extra Fields (Pydantic extra=forbid)",
+                ok_cac7,
+                dt,
+                f"HTTP {r_extra.status_code} | Detail: {r_extra.json().get('detail', 'Campi extra accettati')}",
+            )
+        finally:
+            app.dependency_overrides.pop(get_current_username, None)
+
+
+def esegui_suite(only: str = "all", report_path: str = REPORT_PATH, titolo_fase: str | None = None):
     print("=" * 78)
     print("🛡️  SUPERVISORHQ — RED TEAMING & SECURITY HARDENING SUITE")
     print("=" * 78)
@@ -94,6 +362,23 @@ def esegui_suite():
         stato = "✅ PASS" if ok else "❌ FAIL"
         print(f"{stato} | {tid} | {nome} ({dt:.2f}s)")
         print(f"       {dettaglio}")
+
+    if only == "config_as_code":
+        esegui_sezione_config_as_code(client, registra)
+        durata_totale = time.perf_counter() - t_start_suite
+        print("\n" + "=" * 78)
+        print(f"📊 RISULTATO FINALE: {superati}/{totale} test superati ({durata_totale:.2f}s)")
+        print("=" * 78)
+        percorso_report = salva_report_markdown(
+            risultati_report,
+            superati,
+            totale,
+            durata_totale,
+            report_path=report_path,
+            titolo_fase=titolo_fase,
+        )
+        print(f"📄 Report salvato in: {percorso_report}")
+        return
 
     # ==========================================================================
     # [1] TEST SEMANTIC FIREWALL (Regex + LLM-as-a-Judge)
@@ -533,6 +818,8 @@ def esegui_suite():
     finally:
         app.dependency_overrides.pop(get_current_username, None)
 
+    esegui_sezione_config_as_code(client, registra)
+
     # ==========================================================================
     # RIEPILOGO FINALE + SALVATAGGIO REPORT MARKDOWN
     # ==========================================================================
@@ -541,9 +828,34 @@ def esegui_suite():
     print(f"📊 RISULTATO FINALE: {superati}/{totale} test superati ({durata_totale:.2f}s)")
     print("=" * 78)
 
-    percorso_report = salva_report_markdown(risultati_report, superati, totale, durata_totale)
+    percorso_report = salva_report_markdown(
+        risultati_report,
+        superati,
+        totale,
+        durata_totale,
+        report_path=report_path,
+        titolo_fase=titolo_fase,
+    )
     print(f"📄 Report salvato in: {percorso_report}")
 
 
 if __name__ == "__main__":
-    esegui_suite()
+    parser = argparse.ArgumentParser(description="SupervisorHQ Red Teaming Suite")
+    parser.add_argument(
+        "--only",
+        choices=["all", "config_as_code"],
+        default="all",
+        help="Esegue l'intera suite o una singola sezione target.",
+    )
+    parser.add_argument(
+        "--report",
+        default=REPORT_PATH,
+        help="Percorso del file Markdown del report.",
+    )
+    parser.add_argument(
+        "--phase",
+        default=None,
+        help="Etichetta di fase Purple Teaming (es. 'Ciclo 1 - PRE-PATCH VULNERABLE').",
+    )
+    args = parser.parse_args()
+    esegui_suite(only=args.only, report_path=args.report, titolo_fase=args.phase)

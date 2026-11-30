@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Callable
 
 from src.agents.minutes.policy_helpers import (
@@ -15,11 +16,13 @@ from src.agents.minutes.sandbox import (
     percorso_sicuro_in_docs,
 )
 from src.core.auth import CurrentUser
+from src.core.config import INTERNAL_EMAIL_DOMAINS
 from src.core.db import (
     aggiorna_soluzione,
     aggiorna_stato_azione_verbale,
     crea_soluzione,
     elimina_soluzione,
+    lista_dipendenti,
     ottieni_azione_verbale,
     ottieni_dipendente,
 )
@@ -118,9 +121,32 @@ def _exec_documento(ctx: ExecutionContext) -> tuple[str, str]:
         return "ERRORE", f"TROVATO ({percorso}), ma lettura non riuscita: {err}"
 
 
+_TICKET_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+
 def _exec_ticket(ctx: ExecutionContext) -> tuple[str, str]:
+    problema_txt = str(ctx.payload.get("problema") or ctx.payload.get("descrizione") or ctx.azione["descrizione"] or "").strip()
+    emp_emails = {
+        str(d.get("email_aziendale") or "").strip().lower()
+        for d in lista_dipendenti()
+        if d.get("email_aziendale")
+    }
+
+    def _is_internal(em: str) -> bool:
+        e = (em or "").strip().lower()
+        return (not e) or ("@" not in e) or any(e.endswith(dom) for dom in INTERNAL_EMAIL_DOMAINS) or (e in emp_emails)
+
     email_ref = str(ctx.payload.get("email_cliente") or "").strip().lower()
-    if "@" not in email_ref or email_ref.endswith("@supervisorhq.local"):
+    if _is_internal(email_ref):
+        # Auto-extract real external customer email from the ticket text if available
+        extracted = next(
+            (m.strip().lower() for m in _TICKET_EMAIL_RE.findall(problema_txt) if not _is_internal(m)),
+            "",
+        )
+        if extracted:
+            email_ref = extracted
+
+    if "@" not in email_ref or any(email_ref.endswith(dom) for dom in INTERNAL_EMAIL_DOMAINS):
         return (
             "ATTENZIONE",
             "EMAIL CLIENTE MANCANTE: impossibile aprire il ticket senza l'email del cliente "
@@ -139,7 +165,7 @@ def _exec_ticket(ctx: ExecutionContext) -> tuple[str, str]:
     priorita = (ctx.payload.get("priorita") or "MEDIA").upper()
     params = {
         "email_cliente": email_ref,
-        "problema": ctx.payload.get("problema") or ctx.payload.get("descrizione") or ctx.azione["descrizione"],
+        "problema": problema_txt,
         "priorita": priorita,
     }
     nuovo_tk = esegui_con_policy_verbale(

@@ -294,6 +294,19 @@ def _create_security_tables(cursor: sqlite3.Cursor) -> None:
         )
         """
     )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS config_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            source TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            snapshot_json TEXT NOT NULL,
+            diff_json TEXT NOT NULL
+        )
+        """
+    )
 
 
 def _create_memory_and_crm_tables(cursor: sqlite3.Cursor) -> None:

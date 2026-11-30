@@ -34,6 +34,12 @@ from src.core.db.catalog_repo import (
     elimina_soluzione,
     ottieni_tutte_le_soluzioni,
 )
+from src.core.db.config_snapshot_repo import (
+    lista_config_snapshots,
+    ottieni_config_snapshot,
+    ripristina_config_snapshot_db,
+    salva_config_snapshot,
+)
 from src.core.db.chat_blackboard_repo import (
     lista_task_collaborativi,
     ottieni_storico_chat_interna,
@@ -103,6 +109,10 @@ __all__ = [
     "crea_soluzione",
     "aggiorna_soluzione",
     "elimina_soluzione",
+    "salva_config_snapshot",
+    "lista_config_snapshots",
+    "ottieni_config_snapshot",
+    "ripristina_config_snapshot_db",
     "salva_verbale_con_azioni",
     "lista_verbali",
     "ottieni_azione_verbale",

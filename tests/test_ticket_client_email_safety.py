@@ -122,3 +122,68 @@ def test_commit_ticket_resolution_blocks_internal_operator_email_and_allows_clie
         assert updated is not None
         assert updated["email_cliente"] == "cliente.vero@acme-esterno.it"
         assert updated["stato"] == "CHIUSO"
+
+
+def test_auto_resolves_client_email_from_problem_text_on_commit_and_exec(isolated_db):
+    """Exact reproduction of TK-2026-003: operator Gmail stored on ticket, real client email inside problema."""
+    from src.core.db import aggiorna_google_dipendente
+
+    # Simulate admin having linked their personal Gmail as email_aziendale
+    aggiorna_google_dipendente("admin", "tokens/admin_token.json", "looolawolf@gmail.com")
+
+    # 1. Legacy ticket with operator's Gmail but real client email in `problema`
+    tk = apri_ticket(
+        "looolawolf@gmail.com",
+        "Aprire un ticket ad alta priorità per il cliente 'supporto@clientegamma.it' riguardo al blocco dell'importazione massiva CSV.",
+        "ALTA",
+    )
+    codice = tk["codice_ticket"]
+    headers = _auth_header("admin", "admin")
+
+    with TestClient(app) as client, patch("src.api.routers.tickets.invia_email", return_value="Email inviata (ID: auto)") as mock_send:
+        # Committing even with the stale operator email MUST auto-resolve to supporto@clientegamma.it!
+        r = client.post(
+            f"/api/v1/amministrazione/ticket/{codice}/committa-risoluzione",
+            headers=headers,
+            json={
+                "oggetto_email": f"[{codice}] Problema CSV",
+                "risposta_cliente": "Gentile cliente, stiamo verificando l'importazione CSV.",
+                "nuovo_stato": "IN_LAVORAZIONE",
+                "invia_email_cliente": True,
+                "email_destinatario": "looolawolf@gmail.com",
+            },
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["destinatario_usato"] == "supporto@clientegamma.it"
+        assert mock_send.call_count == 1
+        assert mock_send.call_args.kwargs["destinatario"] == "supporto@clientegamma.it"
+
+        healed = get_ticket_by_code(codice)
+        assert healed is not None
+        assert healed["email_cliente"] == "supporto@clientegamma.it"
+
+    # 2. HITL _exec_ticket also auto-extracts real client email from problema when payload has operator email
+    salva_verbale_con_azioni(
+        username="admin",
+        titolo="Verbale Auto-Resolve",
+        fonte="TESTO",
+        testo_originale="Ticket CSV",
+        riepilogo="Test",
+        azioni=[
+            {
+                "tipo": "TICKET",
+                "assegnatario_username": "admin",
+                "agente_competente": "AGENTE_SUPPORTO",
+                "descrizione": "Blocco CSV per supporto@clientegamma.it",
+                "payload": {
+                    "email_cliente": "looolawolf@gmail.com",
+                    "problema": "Aprire ticket per 'supporto@clientegamma.it' su importazione CSV.",
+                    "priorita": "ALTA",
+                },
+            }
+        ],
+    )
+    res = min_exec.esegui_azione_verbale(azione_id=1, username="admin", is_admin=True)
+    assert res["stato"] == "ESEGUITA"
+    assert "supporto@clientegamma.it" in res["esito"]

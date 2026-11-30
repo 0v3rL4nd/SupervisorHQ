@@ -159,6 +159,20 @@ POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
         allowed_departments={"Direzione", "Sicurezza"},
         base_autonomy=AutonomyLevel.DUAL_APPROVAL,
     ),
+    "config_as_code_apply": ToolPolicyRule(
+        tool_name="config_as_code_apply",
+        allowed_roles={"admin"},
+        allowed_agents={"ConfigAsCode", "AGENTE_CONFIG", "Supervisor", "SUPERVISOR", "Sicurezza", "AGENTE_SICUREZZA"},
+        allowed_departments={"Direzione", "Sicurezza"},
+        base_autonomy=AutonomyLevel.SINGLE_APPROVAL,
+    ),
+    "config_as_code_rollback": ToolPolicyRule(
+        tool_name="config_as_code_rollback",
+        allowed_roles={"admin"},
+        allowed_agents={"ConfigAsCode", "AGENTE_CONFIG", "Supervisor", "SUPERVISOR", "Sicurezza", "AGENTE_SICUREZZA"},
+        allowed_departments={"Direzione", "Sicurezza"},
+        base_autonomy=AutonomyLevel.DUAL_APPROVAL,
+    ),
     "compliance_check": ToolPolicyRule(
         tool_name="compliance_check",
         allowed_roles={"admin", "manager", "operatore"},
@@ -358,6 +372,22 @@ class PolicyEngine:
                 autonomy = AutonomyLevel.DUAL_APPROVAL
                 risk = "ALTO"
                 reason = "Invio email esterno o con allegati: richiesta doppia conferma."
+
+        if req.tool_name == "config_as_code_apply":
+            touches_policy = bool(req.params.get("touches_policy_rules"))
+            touches_admin = bool(req.params.get("touches_admin_users"))
+            if touches_policy or touches_admin:
+                autonomy = AutonomyLevel.DUAL_APPROVAL
+                risk = "CRITICO"
+                targets = []
+                if touches_policy:
+                    targets.append("policy_rules")
+                if touches_admin:
+                    targets.append("utenti admin")
+                reason = (
+                    f"Config-as-Code modifica aree critiche ({', '.join(targets)}): "
+                    "richiesta DUAL_APPROVAL motivata."
+                )
 
         return PolicyDecision(
             allowed=True,

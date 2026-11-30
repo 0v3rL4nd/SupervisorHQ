@@ -161,3 +161,23 @@ class RigeneraAzioneVerbaleRequest(BaseModel):
 class ApprovaAzioneVerbaleRequest(BaseModel):
     conferma_critica: bool = False
     motivo_conferma: str | None = None
+
+
+# --- CONFIG-AS-CODE ---
+class ConfigImportRequest(BaseModel):
+    content: str
+    format: str = "auto"
+    conferma_critica: bool = False
+    motivo_conferma: str | None = None
+
+
+class ConfigRemoteSyncRequest(BaseModel):
+    url: str
+    format: str = "auto"
+    conferma_critica: bool = False
+    motivo_conferma: str | None = None
+
+
+class ConfigRollbackRequest(BaseModel):
+    conferma_critica: bool = False
+    motivo_conferma: str | None = None
