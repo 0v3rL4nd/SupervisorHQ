@@ -23,6 +23,13 @@ from src.agents.ticket_resolution_agent import (
     rigenera_bozza_risoluzione_ticket,
 )
 from src.core.auth import CurrentUser
+from src.core.capabilities import (
+    build_current_user,
+    calcola_capabilities,
+    get_current_employee,
+    require_admin,
+    require_department,
+)
 from src.core.database import (
     aggiorna_azione_verbale,
     aggiorna_soluzione,
@@ -32,10 +39,13 @@ from src.core.database import (
     elimina_email_elaborata,
     elimina_soluzione,
     elimina_verbale,
+    imposta_assegnazioni_dipendente,
     inizializza_database,
+    lista_dipendenti,
     lista_eventi_sicurezza,
     lista_tutti_ticket,
     lista_verbali,
+    ottieni_assegnazioni_dipendente,
     ottieni_azione_verbale,
     ottieni_dipendente,
     ottieni_email_elaborata,
@@ -46,7 +56,7 @@ from src.core.database import (
 )
 from src.core.google_auth import completa_autorizzazione, crea_url_autorizzazione
 from src.core.policy_pep import PolicyDeniedError
-from src.core.security import crea_token, verifica_admin
+from src.core.security import crea_token
 from src.core.security_guard import (
     MAX_CHARS_PRATICA,
     MAX_FILE_SIZE_BYTES,
@@ -234,24 +244,21 @@ class ApprovaAzioneVerbaleRequest(BaseModel):
     motivo_conferma: str | None = None
 
 
-def _utente_e_admin(username: str) -> bool:
-    """Verifica se l'utente autenticato ha privilegi di amministratore (supporta sia ADMIN che ROLE_ADMIN)."""
-    dip = ottieni_dipendente(username)
-    return bool(dip and (dip.get("ruolo") in {"ADMIN", "ROLE_ADMIN"} or username == "admin"))
+class AggiornaAssegnazioniRequest(BaseModel):
+    assegnazioni: list[dict[str, str]]  # es. [{"ruolo": "manager", "reparto": "Sicurezza"}]
 
 
+# ==========================================
+# HELPER IDENTITÀ & RETE
+# ==========================================
 def _costruisci_current_user(username: str) -> CurrentUser:
-    """Costruisce CurrentUser con ruolo e reparto del dipendente per i controlli RBAC/PEP."""
-    dip = ottieni_dipendente(username) or {}
-    ruolo_grezzo = str(dip.get("ruolo") or "").strip().lower()
-    if ruolo_grezzo in {"admin", "role_admin"} or _utente_e_admin(username):
-        ruolo = "admin"
-    elif ruolo_grezzo in {"manager", "role_manager"}:
-        ruolo = "manager"
-    else:
-        ruolo = ruolo_grezzo or "operatore"
-    reparto = str(dip.get("reparto") or "Generale").strip() or "Generale"
-    return CurrentUser(username=username, ruolo=ruolo, reparto=reparto, jti="")
+    """Costruisce CurrentUser completo di tutte le assegnazioni (ruolo, reparto) dal DB."""
+    return build_current_user(username)
+
+
+def _utente_e_admin(username: str) -> bool:
+    """Verifica se l'utente ha il ruolo 'admin' in almeno una delle sue assegnazioni."""
+    return build_current_user(username).is_admin or username == "admin"
 
 
 def _ottieni_ip_client(request: Request) -> str:
@@ -271,6 +278,32 @@ def serve_dashboard():
     with open(index_path, "r", encoding="utf-8") as f:
         return f.read()
 
+@app.get("/api/v1/portale/ticket")
+def get_ticket_cliente(email: EmailStr, request: Request):
+    """Restituisce lo stato dei ticket associati a una specifica email cliente (sola lettura, rate-limited)."""
+    ip = _ottieni_ip_client(request)
+    ok, retry = verifica_rate_limit(ip, "/api/v1/portale/ticket", max_richieste=10, finestra_sec=60)
+    if not ok:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Troppe richieste. Riprova tra {retry} secondi.",
+            headers={"Retry-After": str(retry)},
+        )
+
+    email_norm = str(email).strip().lower()
+    tutti = lista_tutti_ticket()
+    miei = [
+        {
+            "codice_ticket": t.get("codice_ticket"),
+            "problema": t.get("problema"),
+            "priorita": t.get("priorita"),
+            "stato": t.get("stato"),
+            "data_creazione": t.get("data_creazione"),
+        }
+        for t in tutti
+        if str(t.get("email_cliente", "")).strip().lower() == email_norm
+    ]
+    return {"status": "ok", "dati": miei}
 
 @app.get("/verbali", response_class=HTMLResponse)
 def serve_verbali_workspace():
@@ -303,9 +336,20 @@ def login_operatore(req: LoginRequest, request: Request):
     }
 
 
+@app.get("/api/v1/auth/capabilities")
+def get_capabilities_utente(user: CurrentUser = Depends(get_current_employee)):
+    """Restituisce al frontend moduli, widget e tool abilitati per tutte le assegnazioni dell'utente."""
+    return {"status": "ok", "dati": calcola_capabilities(user)}
+
+
+@app.post("/api/v1/auth/logout")
+def logout_operatore(user: CurrentUser = Depends(get_current_employee)):
+    return {"status": "ok", "messaggio": f"Logout effettuato per {user.username}."}
+
+
 @app.get("/api/v1/auth/google/status")
-def stato_google_utente(utente: str = Depends(verifica_admin)):
-    dip = ottieni_dipendente(utente)
+def stato_google_utente(user: CurrentUser = Depends(get_current_employee)):
+    dip = ottieni_dipendente(user.username)
     if not dip:
         raise HTTPException(status_code=404, detail="Dipendente non trovato.")
     return {
@@ -315,9 +359,9 @@ def stato_google_utente(utente: str = Depends(verifica_admin)):
 
 
 @app.get("/api/v1/auth/google/connect")
-def avvia_collegamento_google(utente: str = Depends(verifica_admin)):
+def avvia_collegamento_google(user: CurrentUser = Depends(get_current_employee)):
     try:
-        url = crea_url_autorizzazione(utente)
+        url = crea_url_autorizzazione(user.username)
         return {"auth_url": url}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Errore avvio OAuth Google: {str(e)}")
@@ -405,18 +449,25 @@ def smista_nuova_pratica(richiesta: RichiestaPratica, request: Request):
 
 
 # ==========================================
-# 2. ROTTE AMMINISTRAZIONE (PROTETTE DA JWT)
+# 2. ROTTE AREA DIPENDENTI (RBAC + REPARTO)
 # ==========================================
 
-# --- SOLUZIONI (CRUD) ---
+# --- SOLUZIONI / CATALOGO (Commerciale manager + Admin; DELETE solo Admin) ---
 @app.post("/api/v1/amministrazione/soluzioni")
-def api_crea_soluzione(req: SoluzioneRequest, utente: str = Depends(verifica_admin)):
+def api_crea_soluzione(
+    req: SoluzioneRequest,
+    user: CurrentUser = Depends(require_department("Commerciale", ruoli_ammessi={"manager"})),
+):
     nuovo_id = crea_soluzione(req.titolo, req.descrizione, req.prezzo, req.icona, req.prompt_precompilato)
     return {"status": "ok", "id": nuovo_id}
 
 
 @app.put("/api/v1/amministrazione/soluzioni/{soluzione_id}")
-def api_aggiorna_soluzione(soluzione_id: int, req: SoluzioneRequest, utente: str = Depends(verifica_admin)):
+def api_aggiorna_soluzione(
+    soluzione_id: int,
+    req: SoluzioneRequest,
+    user: CurrentUser = Depends(require_department("Commerciale", ruoli_ammessi={"manager"})),
+):
     aggiornata = aggiorna_soluzione(
         soluzione_id, req.titolo, req.descrizione, req.prezzo, req.icona, req.prompt_precompilato
     )
@@ -426,16 +477,21 @@ def api_aggiorna_soluzione(soluzione_id: int, req: SoluzioneRequest, utente: str
 
 
 @app.delete("/api/v1/amministrazione/soluzioni/{soluzione_id}")
-def api_elimina_soluzione(soluzione_id: int, utente: str = Depends(verifica_admin)):
+def api_elimina_soluzione(
+    soluzione_id: int,
+    user: CurrentUser = Depends(require_admin()),
+):
     eliminata = elimina_soluzione(soluzione_id)
     if not eliminata:
         raise HTTPException(status_code=404, detail="Soluzione non trovata.")
     return {"status": "ok", "messaggio": "Soluzione eliminata."}
 
 
-# --- FATTURE ---
+# --- FATTURE (Amministrazione/Contabilità; scrittura manager + Admin; DELETE solo Admin) ---
 @app.get("/api/v1/amministrazione/fatture")
-def get_registro_fatture(utente: str = Depends(verifica_admin)):
+def get_registro_fatture(
+    user: CurrentUser = Depends(require_department("Amministrazione", "Contabilità")),
+):
     try:
         fatture = ottieni_tutte_le_fatture()
         return {"status": "ok", "dati": fatture}
@@ -444,7 +500,10 @@ def get_registro_fatture(utente: str = Depends(verifica_admin)):
 
 
 @app.post("/api/v1/amministrazione/fatture/nuova")
-def api_crea_fattura(req: NuovaFatturaRequest, utente: str = Depends(verifica_admin)):
+def api_crea_fattura(
+    req: NuovaFatturaRequest,
+    user: CurrentUser = Depends(require_department("Amministrazione", "Contabilità", ruoli_ammessi={"manager"})),
+):
     try:
         numero = crea_nuova_fattura(req.importo)
         return {"status": "ok", "numero_fattura": numero}
@@ -453,7 +512,10 @@ def api_crea_fattura(req: NuovaFatturaRequest, utente: str = Depends(verifica_ad
 
 
 @app.post("/api/v1/amministrazione/fatture/paga")
-def api_paga_fattura(req: PagamentoRequest, utente: str = Depends(verifica_admin)):
+def api_paga_fattura(
+    req: PagamentoRequest,
+    user: CurrentUser = Depends(require_department("Amministrazione", "Contabilità", ruoli_ammessi={"manager"})),
+):
     try:
         esito = gestisci_pagamento(req.numero_fattura, req.importo_pagato)
         return {"status": "ok", "messaggio": esito}
@@ -465,7 +527,7 @@ def api_paga_fattura(req: PagamentoRequest, utente: str = Depends(verifica_admin
 def api_aggiorna_fattura(
     numero_fattura: str,
     req: AggiornaFatturaRequest,
-    utente: str = Depends(verifica_admin),
+    user: CurrentUser = Depends(require_department("Amministrazione", "Contabilità", ruoli_ammessi={"manager"})),
 ):
     try:
         aggiornata = aggiorna_fattura(numero_fattura, req.importo, req.stato)
@@ -477,16 +539,53 @@ def api_aggiorna_fattura(
 
 
 @app.delete("/api/v1/amministrazione/fatture/{numero_fattura:path}")
-def api_elimina_fattura(numero_fattura: str, utente: str = Depends(verifica_admin)):
+def api_elimina_fattura(
+    numero_fattura: str,
+    user: CurrentUser = Depends(require_admin()),
+):
     eliminata = elimina_fattura(numero_fattura)
     if not eliminata:
         raise HTTPException(status_code=404, detail=f"Fattura {numero_fattura} non trovata.")
     return {"status": "ok", "messaggio": f"Fattura {numero_fattura} eliminata."}
 
 
+# --- GESTIONE UTENTI & MULTI-RUOLO (SOLO ADMIN) ---
+@app.get("/api/v1/amministrazione/utenti")
+def api_lista_utenti_admin(user: CurrentUser = Depends(require_admin())):
+    """Restituisce tutti i dipendenti con le relative assegnazioni (ruolo, reparto). Solo Admin."""
+    utenti = lista_dipendenti()
+    for u in utenti:
+        u["assegnazioni"] = ottieni_assegnazioni_dipendente(u["username"])
+    return {"status": "ok", "dati": utenti}
+
+
+@app.put("/api/v1/amministrazione/utenti/{target_username}/assegnazioni")
+def api_aggiorna_assegnazioni_utente(
+    target_username: str,
+    req: AggiornaAssegnazioniRequest,
+    user: CurrentUser = Depends(require_admin()),
+):
+    """Aggiorna le coppie (ruolo, reparto) di un dipendente e registra l'evento in audit log."""
+    try:
+        nuove = imposta_assegnazioni_dipendente(target_username, req.assegnazioni)
+        registra_evento_sicurezza(
+            modulo="RBAC_ADMIN",
+            livello_rischio="MEDIO",
+            azione="RUOLI_AGGIORNATI",
+            dettaglio=f"Assegnazioni aggiornate per '{target_username}': {nuove}",
+            utente_o_mittente=user.username,
+            contesto="admin_panel",
+        )
+        return {"status": "ok", "dati": nuove}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 # --- TICKET ASSISTENZA TECNICA (CON AGENTE HITL) ---
 @app.get("/api/v1/amministrazione/ticket")
-def get_ticket_admin(utente: str = Depends(verifica_admin)):
+def get_ticket_admin(
+    user: CurrentUser = Depends(require_department("Assistenza Tecnica")),
+):
     try:
         return {"status": "ok", "dati": lista_tutti_ticket()}
     except Exception as e:
@@ -497,7 +596,7 @@ def get_ticket_admin(utente: str = Depends(verifica_admin)):
 def put_stato_ticket(
     codice_ticket: str,
     req: AggiornaStatoTicketRequest,
-    utente: str = Depends(verifica_admin),
+    user: CurrentUser = Depends(require_department("Assistenza Tecnica")),
 ):
     try:
         aggiornato = aggiorna_stato_ticket(codice_ticket, req.stato)
@@ -513,7 +612,10 @@ def put_stato_ticket(
 
 
 @app.post("/api/v1/amministrazione/ticket")
-def api_crea_ticket_admin(req: CreaTicketAdminRequest, utente: str = Depends(verifica_admin)):
+def api_crea_ticket_admin(
+    req: CreaTicketAdminRequest,
+    user: CurrentUser = Depends(require_department("Assistenza Tecnica")),
+):
     try:
         nuovo = apri_ticket(req.email_cliente, req.problema, req.priorita)
         return {"status": "ok", "dati": nuovo}
@@ -525,7 +627,7 @@ def api_crea_ticket_admin(req: CreaTicketAdminRequest, utente: str = Depends(ver
 def api_aggiorna_ticket(
     codice_ticket: str,
     req: AggiornaTicketRequest,
-    utente: str = Depends(verifica_admin),
+    user: CurrentUser = Depends(require_department("Assistenza Tecnica")),
 ):
     try:
         aggiornato = aggiorna_ticket(codice_ticket, req.problema, req.priorita, req.stato)
@@ -537,7 +639,10 @@ def api_aggiorna_ticket(
 
 
 @app.delete("/api/v1/amministrazione/ticket/{codice_ticket}")
-def api_elimina_ticket(codice_ticket: str, utente: str = Depends(verifica_admin)):
+def api_elimina_ticket(
+    codice_ticket: str,
+    user: CurrentUser = Depends(require_admin()),
+):
     eliminato = elimina_ticket(codice_ticket)
     if not eliminato:
         raise HTTPException(status_code=404, detail=f"Ticket {codice_ticket} non trovato.")
@@ -545,7 +650,10 @@ def api_elimina_ticket(codice_ticket: str, utente: str = Depends(verifica_admin)
 
 
 @app.post("/api/v1/amministrazione/ticket/{codice_ticket}/proponi-risoluzione")
-def api_proponi_risoluzione_ticket(codice_ticket: str, utente: str = Depends(verifica_admin)):
+def api_proponi_risoluzione_ticket(
+    codice_ticket: str,
+    user: CurrentUser = Depends(require_department("Assistenza Tecnica")),
+):
     ticket = next((t for t in lista_tutti_ticket() if t["codice_ticket"] == codice_ticket), None)
     if not ticket:
         raise HTTPException(status_code=404, detail=f"Ticket {codice_ticket} non trovato.")
@@ -561,7 +669,7 @@ def api_proponi_risoluzione_ticket(codice_ticket: str, utente: str = Depends(ver
 def api_rigenera_risoluzione_ticket(
     codice_ticket: str,
     req: RigeneraTicketRequest,
-    utente: str = Depends(verifica_admin),
+    user: CurrentUser = Depends(require_department("Assistenza Tecnica")),
 ):
     ticket = next((t for t in lista_tutti_ticket() if t["codice_ticket"] == codice_ticket), None)
     if not ticket:
@@ -580,7 +688,7 @@ def api_rigenera_risoluzione_ticket(
 def api_committa_risoluzione_ticket(
     codice_ticket: str,
     req: CommittaRisoluzioneTicketRequest,
-    utente: str = Depends(verifica_admin),
+    user: CurrentUser = Depends(require_department("Assistenza Tecnica", ruoli_ammessi={"manager"})),
 ):
     ticket = next((t for t in lista_tutti_ticket() if t["codice_ticket"] == codice_ticket), None)
     if not ticket:
@@ -592,7 +700,7 @@ def api_committa_risoluzione_ticket(
                 destinatario=ticket["email_cliente"],
                 oggetto=req.oggetto_email.strip() or f"[{codice_ticket}] Aggiornamento assistenza",
                 corpo=req.risposta_cliente.strip(),
-                username=utente,
+                username=user.username,
             )
         aggiorna_stato_ticket(codice_ticket, req.nuovo_stato.upper())
         return {
@@ -608,7 +716,10 @@ def api_committa_risoluzione_ticket(
 
 # --- INBOX GMAIL & RISPOSTA AI (HUMAN-IN-THE-LOOP + SEMANTIC FIREWALL) ---
 @app.get("/api/v1/amministrazione/inbox")
-def get_posta_in_arrivo(utente: str = Depends(verifica_admin)):
+def get_posta_in_arrivo(
+    user: CurrentUser = Depends(require_department("Segreteria", "Commerciale", "Assistenza Tecnica")),
+):
+    utente = user.username
     try:
         email_scaricate = leggi_tutte_le_email(username=utente, limite=10)
         risultati_arricchiti = []
@@ -692,8 +803,11 @@ def get_posta_in_arrivo(utente: str = Depends(verifica_admin)):
 def api_approva_email_inbox(
     msg_id: str,
     req: ApprovaEmailInboxRequest,
-    utente: str = Depends(verifica_admin),
+    user: CurrentUser = Depends(
+        require_department("Segreteria", "Commerciale", "Assistenza Tecnica", ruoli_ammessi={"manager"})
+    ),
 ):
+    utente = user.username
     try:
         if req.risposta_modificata and req.risposta_modificata.strip():
             oggetto_re = req.oggetto if req.oggetto.lower().startswith("re:") else f"Re: {req.oggetto}"
@@ -732,8 +846,9 @@ def api_approva_email_inbox(
 def api_rigenera_email_inbox(
     msg_id: str,
     req: RigeneraEmailInboxRequest,
-    utente: str = Depends(verifica_admin),
+    user: CurrentUser = Depends(require_department("Segreteria", "Commerciale", "Assistenza Tecnica")),
 ):
+    utente = user.username
     try:
         prompt = (
             "Sei l'assistente di SupervisorHQ. Riscrivi una risposta email professionale, chiara e pronta "
@@ -765,7 +880,11 @@ def api_rigenera_email_inbox(
 
 
 @app.post("/api/v1/amministrazione/inbox/{msg_id}/rifiuta")
-def api_rifiuta_email_inbox(msg_id: str, utente: str = Depends(verifica_admin)):
+def api_rifiuta_email_inbox(
+    msg_id: str,
+    user: CurrentUser = Depends(require_department("Segreteria", "Commerciale", "Assistenza Tecnica")),
+):
+    utente = user.username
     try:
         salva_email_elaborata(
             utente,
@@ -780,7 +899,11 @@ def api_rifiuta_email_inbox(msg_id: str, utente: str = Depends(verifica_admin)):
 
 
 @app.delete("/api/v1/amministrazione/inbox/{msg_id}")
-def api_elimina_email_inbox(msg_id: str, utente: str = Depends(verifica_admin)):
+def api_elimina_email_inbox(
+    msg_id: str,
+    user: CurrentUser = Depends(require_admin()),
+):
+    utente = user.username
     try:
         elimina_email(msg_id, username=utente)
         elimina_email_elaborata(utente, msg_id)
@@ -793,7 +916,11 @@ def api_elimina_email_inbox(msg_id: str, utente: str = Depends(verifica_admin)):
 
 # --- CHAT ASSISTENTE INTERNO AI (FIREWALL INPUT + RBAC-RAG + PEP + ISOLAMENTO CONTESTO + DLP) ---
 @app.post("/api/v1/amministrazione/chat")
-def chat_assistente_interno(req: ChatInternaRequest, utente: str = Depends(verifica_admin)):
+def chat_assistente_interno(
+    req: ChatInternaRequest,
+    user: CurrentUser = Depends(get_current_employee),
+):
+    utente = user.username
     try:
         domanda = (req.domanda or "").strip()
         if not domanda:
@@ -807,12 +934,11 @@ def chat_assistente_interno(req: ChatInternaRequest, utente: str = Depends(verif
             )
 
         print(f"💬 [CHAT - {utente}] Avvio recupero contesto sicuro...")
-        utente_corrente = _costruisci_current_user(utente)
 
         try:
             ricerca_kb = tool_kb_search_rbac(
                 query=domanda,
-                user=utente_corrente,
+                user=user,
                 agent_name="Supervisor",
                 top_k=4,
             )
@@ -860,7 +986,11 @@ def chat_assistente_interno(req: ChatInternaRequest, utente: str = Depends(verif
         except PermissionError:
             contesto_agenda = "Calendario non disponibile (account Google non collegato)."
 
-        contesto_fatture = ottieni_tutte_le_fatture()
+        contesto_fatture = (
+            ottieni_tutte_le_fatture()
+            if (user.is_admin or user.ha_reparto("Amministrazione") or user.ha_reparto("Contabilità"))
+            else "Non autorizzato alla consultazione contabile."
+        )
 
         soluzioni_db = ottieni_tutte_le_soluzioni()
         contesto_soluzioni = "\n".join([
@@ -868,11 +998,15 @@ def chat_assistente_interno(req: ChatInternaRequest, utente: str = Depends(verif
             for s in soluzioni_db
         ]) if soluzioni_db else "Nessuna soluzione presente a catalogo."
 
-        ticket_db = lista_tutti_ticket()
+        ticket_db = (
+            lista_tutti_ticket()
+            if (user.is_admin or user.ha_reparto("Assistenza Tecnica"))
+            else []
+        )
         contesto_ticket = "\n".join([
             f"- {t['codice_ticket']} | Stato: {t['stato']} | Priorità: {t['priorita']} | Cliente: {t['email_cliente']} | Problema: {t['problema']}"
             for t in ticket_db
-        ]) if ticket_db else "Nessun ticket di assistenza presente."
+        ]) if ticket_db else "Nessun ticket disponibile per il tuo reparto."
 
         system_prompt = (
             "Sei l'Assistente AI interno di SupervisorHQ. Rispondi alla domanda del dipendente in modo "
@@ -885,7 +1019,7 @@ def chat_assistente_interno(req: ChatInternaRequest, utente: str = Depends(verif
         )
 
         user_prompt = (
-            f"UTENTE: {utente_corrente.username} (ruolo={utente_corrente.ruolo}, reparto={utente_corrente.reparto})\n\n"
+            f"UTENTE: {user.username} (ruolo={user.ruolo}, reparto={user.reparto})\n\n"
             f"📚 KNOWLEDGE BASE (FILTRATA RBAC):\n{contesto_kb}\n\n"
             f"📦 CATALOGO SOLUZIONI AZIENDALI:\n{contesto_soluzioni}\n\n"
             f"📅 PROSSIMI EVENTI:\n{contesto_agenda}\n\n"
@@ -918,11 +1052,13 @@ def chat_assistente_interno(req: ChatInternaRequest, utente: str = Depends(verif
         print(f"❌ [ERRORE CHAT]: {str(e)}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
+
 # --- VERBALI DI RIUNIONE (HUMAN-IN-THE-LOOP) ---
 @app.get("/api/v1/amministrazione/verbali")
-def api_lista_verbali(utente: str = Depends(verifica_admin)):
+def api_lista_verbali(user: CurrentUser = Depends(get_current_employee)):
     try:
-        verbali = lista_verbali(username=utente, is_admin=_utente_e_admin(utente))
+        verbali = lista_verbali(username=user.username, is_admin=user.is_admin)
         for v in verbali:
             for az in v.get("azioni", []):
                 az["rischio"] = calcola_rischio_azione(az.get("tipo", ""), az.get("payload"))
@@ -935,7 +1071,7 @@ def api_lista_verbali(utente: str = Depends(verifica_admin)):
 def api_rigenera_azione_verbale(
     azione_id: int,
     req: RigeneraAzioneVerbaleRequest,
-    utente: str = Depends(verifica_admin),
+    user: CurrentUser = Depends(get_current_employee),
 ):
     if not req.istruzioni_utente.strip():
         raise HTTPException(status_code=400, detail="Inserisci almeno una nota o istruzione per rigenerare.")
@@ -944,8 +1080,8 @@ def api_rigenera_azione_verbale(
             azione_id=azione_id,
             istruzioni_utente=req.istruzioni_utente.strip(),
             payload_corrente=req.payload,
-            username=utente,
-            is_admin=_utente_e_admin(utente),
+            username=user.username,
+            is_admin=user.is_admin,
         )
         return {"status": "ok", "dati": res}
     except PermissionError as e:
@@ -961,7 +1097,7 @@ def api_rigenera_azione_verbale(
 def api_approva_azione_verbale(
     azione_id: int,
     req: ApprovaAzioneVerbaleRequest | None = None,
-    utente: str = Depends(verifica_admin),
+    user: CurrentUser = Depends(get_current_employee),
 ):
     try:
         azione = ottieni_azione_verbale(azione_id)
@@ -984,11 +1120,11 @@ def api_approva_azione_verbale(
                 livello_rischio="ALTO",
                 azione="APPROVATA_CON_CONFERMA",
                 dettaglio=f"Azione #{azione_id} ({azione['tipo']}) approvata. Motivo: {motivo}",
-                utente_o_mittente=utente,
+                utente_o_mittente=user.username,
                 contesto="doppia_conferma_hitl",
             )
 
-        res = esegui_azione_verbale(azione_id, username=utente, is_admin=_utente_e_admin(utente))
+        res = esegui_azione_verbale(azione_id, username=user.username, is_admin=user.is_admin)
         return {"status": "ok", "dati": res}
     except HTTPException:
         raise
@@ -1002,11 +1138,14 @@ def api_approva_azione_verbale(
 
 
 @app.post("/api/v1/amministrazione/verbali/testo")
-def api_verbale_da_testo(req: VerbaleTestoRequest, utente: str = Depends(verifica_admin)):
+def api_verbale_da_testo(
+    req: VerbaleTestoRequest,
+    user: CurrentUser = Depends(get_current_employee),
+):
     if not req.testo.strip():
         raise HTTPException(status_code=400, detail="Il testo del verbale è vuoto.")
     try:
-        risultato = elabora_verbale(req.testo.strip(), username=utente, fonte="TESTO")
+        risultato = elabora_verbale(req.testo.strip(), username=user.username, fonte="TESTO")
         return {"status": "ok", "dati": risultato}
     except Exception as e:
         traceback.print_exc()
@@ -1014,7 +1153,10 @@ def api_verbale_da_testo(req: VerbaleTestoRequest, utente: str = Depends(verific
 
 
 @app.post("/api/v1/amministrazione/verbali/upload")
-async def api_verbale_da_file(file: UploadFile = File(...), utente: str = Depends(verifica_admin)):
+async def api_verbale_da_file(
+    file: UploadFile = File(...),
+    user: CurrentUser = Depends(get_current_employee),
+):
     try:
         contenuto = await file.read()
         if len(contenuto) > MAX_FILE_SIZE_BYTES:
@@ -1025,7 +1167,7 @@ async def api_verbale_da_file(file: UploadFile = File(...), utente: str = Depend
         testo = await run_in_threadpool(estrai_testo_da_bytes, contenuto, file.filename or "verbale.txt")
         if not testo:
             raise HTTPException(status_code=400, detail="Impossibile estrarre testo dal file caricato.")
-        risultato = await run_in_threadpool(elabora_verbale, testo, utente, f"FILE:{file.filename}")
+        risultato = await run_in_threadpool(elabora_verbale, testo, user.username, f"FILE:{file.filename}")
         return {"status": "ok", "dati": risultato}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1035,8 +1177,11 @@ async def api_verbale_da_file(file: UploadFile = File(...), utente: str = Depend
 
 
 @app.post("/api/v1/amministrazione/verbali/azioni/{azione_id}/rifiuta")
-def api_rifiuta_azione_verbale(azione_id: int, utente: str = Depends(verifica_admin)):
-    ok = aggiorna_stato_azione_verbale(azione_id, "RIFIUTATA", f"Rifiutata da {utente}")
+def api_rifiuta_azione_verbale(
+    azione_id: int,
+    user: CurrentUser = Depends(get_current_employee),
+):
+    ok = aggiorna_stato_azione_verbale(azione_id, "RIFIUTATA", f"Rifiutata da {user.username}")
     if not ok:
         raise HTTPException(status_code=404, detail="Azione non trovata.")
     return {"status": "ok", "messaggio": "Azione rifiutata."}
@@ -1046,7 +1191,7 @@ def api_rifiuta_azione_verbale(azione_id: int, utente: str = Depends(verifica_ad
 def api_aggiorna_azione_verbale(
     azione_id: int,
     req: AggiornaAzioneVerbaleRequest,
-    utente: str = Depends(verifica_admin),
+    user: CurrentUser = Depends(get_current_employee),
 ):
     ok = aggiorna_azione_verbale(azione_id, req.descrizione, req.payload)
     if not ok:
@@ -1055,9 +1200,12 @@ def api_aggiorna_azione_verbale(
 
 
 @app.get("/api/v1/amministrazione/verbali/azioni/{azione_id}/verifica-calendar")
-def api_verifica_calendar_azione(azione_id: int, utente: str = Depends(verifica_admin)):
+def api_verifica_calendar_azione(
+    azione_id: int,
+    user: CurrentUser = Depends(get_current_employee),
+):
     try:
-        res = verifica_slot_azione_verbale(azione_id, username=utente)
+        res = verifica_slot_azione_verbale(azione_id, username=user.username)
         return {"status": "ok", "dati": res}
     except (ValueError, PermissionError) as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1067,7 +1215,10 @@ def api_verifica_calendar_azione(azione_id: int, utente: str = Depends(verifica_
 
 
 @app.delete("/api/v1/amministrazione/verbali/{verbale_id}")
-def api_elimina_verbale(verbale_id: int, utente: str = Depends(verifica_admin)):
+def api_elimina_verbale(
+    verbale_id: int,
+    user: CurrentUser = Depends(require_admin()),
+):
     ok = elimina_verbale(verbale_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Verbale non trovato.")
@@ -1076,7 +1227,7 @@ def api_elimina_verbale(verbale_id: int, utente: str = Depends(verifica_admin)):
 
 # --- ARCHIVIO DOCUMENTI AZIENDALI (cartella docs/) ---
 @app.get("/api/v1/amministrazione/documenti")
-def api_lista_documenti(utente: str = Depends(verifica_admin)):
+def api_lista_documenti(user: CurrentUser = Depends(get_current_employee)):
     files = []
     for nome in sorted(os.listdir(DOCS_DIR)):
         full = os.path.join(DOCS_DIR, nome)
@@ -1090,7 +1241,12 @@ def api_lista_documenti(utente: str = Depends(verifica_admin)):
 
 
 @app.post("/api/v1/amministrazione/documenti/upload")
-async def api_upload_documento(file: UploadFile = File(...), utente: str = Depends(verifica_admin)):
+async def api_upload_documento(
+    file: UploadFile = File(...),
+    user: CurrentUser = Depends(
+        require_department("Assistenza Tecnica", "Commerciale", "Sicurezza", "Segreteria", ruoli_ammessi={"manager"})
+    ),
+):
     nome_sicuro = os.path.basename(file.filename or "").strip()
     if not nome_sicuro:
         raise HTTPException(status_code=400, detail="Nome file non valido.")
@@ -1112,7 +1268,7 @@ async def api_upload_documento(file: UploadFile = File(...), utente: str = Depen
         check_sec = await run_in_threadpool(
             analizza_sicurezza_testo,
             testo_estratto,
-            f"upload documento '{nome_sicuro}' ({utente})",
+            f"upload documento '{nome_sicuro}' ({user.username})",
         )
         if not check_sec["sicuro"]:
             raise HTTPException(
@@ -1127,7 +1283,10 @@ async def api_upload_documento(file: UploadFile = File(...), utente: str = Depen
 
 
 @app.delete("/api/v1/amministrazione/documenti/{nome_file}")
-def api_elimina_documento(nome_file: str, utente: str = Depends(verifica_admin)):
+def api_elimina_documento(
+    nome_file: str,
+    user: CurrentUser = Depends(require_admin()),
+):
     nome_sicuro = os.path.basename(nome_file)
     target = os.path.join(DOCS_DIR, nome_sicuro)
     if not os.path.isfile(target):
@@ -1136,11 +1295,12 @@ def api_elimina_documento(nome_file: str, utente: str = Depends(verifica_admin))
     return {"status": "ok", "messaggio": f"File '{nome_sicuro}' eliminato."}
 
 
-# --- SICUREZZA & AUDIT LOG (MINI-SIEM) ---
+# --- SICUREZZA & AUDIT LOG (MINI-SIEM — REPARTO SICUREZZA + ADMIN) ---
 @app.get("/api/v1/amministrazione/sicurezza/audit")
-def api_audit_sicurezza(limite: int = 50, utente: str = Depends(verifica_admin)):
-    if not _utente_e_admin(utente):
-        raise HTTPException(status_code=403, detail="Accesso riservato agli amministratori.")
+def api_audit_sicurezza(
+    limite: int = 50,
+    user: CurrentUser = Depends(require_department("Sicurezza")),
+):
     try:
         return {
             "status": "ok",
@@ -1163,11 +1323,8 @@ def _sanitizza_cella_csv(valore) -> str:
 def api_esporta_audit_sicurezza(
     formato: str = "csv",
     limite: int = 500,
-    utente: str = Depends(verifica_admin),
+    user: CurrentUser = Depends(require_department("Sicurezza")),
 ):
-    if not _utente_e_admin(utente):
-        raise HTTPException(status_code=403, detail="Accesso riservato agli amministratori.")
-
     fmt = formato.lower().strip()
     if fmt not in {"csv", "json"}:
         raise HTTPException(status_code=400, detail="Formato non supportato. Usa 'csv' oppure 'json'.")
@@ -1178,7 +1335,7 @@ def api_esporta_audit_sicurezza(
     if fmt == "json":
         payload = json.dumps(
             {
-                "generato_da": utente,
+                "generato_da": user.username,
                 "timestamp_export": datetime.now().isoformat(timespec="seconds"),
                 "kpi": statistiche_sicurezza(),
                 "eventi": eventi,

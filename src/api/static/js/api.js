@@ -34,3 +34,26 @@ export async function apiFetch(url, options = {}, requiresAuth = false) {
     }
     return data;
 }
+
+export async function fetchCapabilities() {
+    return apiFetch('/api/v1/auth/capabilities', {}, true);
+}
+
+export async function fetchAuditSicurezza(limite = 50) {
+    return apiFetch(`/api/v1/amministrazione/sicurezza/audit?limite=${limite}`, {}, true);
+}
+
+export async function fetchUtentiAdmin() {
+    return apiFetch('/api/v1/amministrazione/utenti', {}, true);
+}
+
+export async function aggiornaAssegnazioniUtente(username, assegnazioni) {
+    return apiFetch(
+        `/api/v1/amministrazione/utenti/${encodeURIComponent(username)}/assegnazioni`,
+        {
+            method: 'PUT',
+            body: JSON.stringify({ assegnazioni }),
+        },
+        true
+    );
+}

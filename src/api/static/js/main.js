@@ -1,5 +1,10 @@
-import { apiFetch, getToken, setToken, clearToken } from './api.js';
-import { caricaCatalogoClienti, inviaPraticaCliente } from './client.js';
+import { apiFetch, getToken, setToken, clearToken, fetchCapabilities } from './api.js';
+import {
+    caricaCatalogoClienti,
+    inviaPraticaCliente,
+    inizializzaEventiClient,
+} from './client.js';
+import { applicaCapabilitiesUI } from './capabilities_ui.js';
 import {
     caricaTuttiDatiAdmin,
     sincronizzaInbox,
@@ -17,6 +22,16 @@ import {
     esportaAuditSicurezza,
 } from './admin.js';
 
+/* --- TEMA DARK / LIGHT --- */
+function applicaTema(tema) {
+    document.documentElement.setAttribute('data-theme', tema);
+    localStorage.setItem('shq_theme', tema);
+    const btn = document.getElementById('btn_theme_toggle');
+    if (btn) {
+        btn.textContent = tema === 'dark' ? '☀️ Chiaro' : '🌙 Scuro';
+    }
+}
+
 function aggiornaPulsanteLogout() {
     const btnLogout = document.getElementById('btn_logout');
     if (btnLogout) {
@@ -30,6 +45,44 @@ export function mostraVista(nome) {
     });
     document.getElementById(nome)?.classList.remove('hidden');
     aggiornaPulsanteLogout();
+}
+
+function attivaTab(tabId) {
+    let titolo = '';
+    document.querySelectorAll('.tab-btn').forEach((b) => {
+        const isTarget = b.dataset.tab === tabId;
+        b.classList.toggle('active', isTarget);
+        if (isTarget && b.dataset.title) {
+            titolo = b.dataset.title;
+        }
+    });
+    document.querySelectorAll('.admin-panel').forEach((p) => {
+        p.classList.toggle('hidden', p.id !== tabId);
+    });
+    const titleEl = document.getElementById('active_section_title');
+    if (titleEl && titolo) {
+        titleEl.textContent = titolo;
+    }
+}
+
+async function caricaWorkspaceDipendente() {
+    try {
+        const resCaps = await fetchCapabilities();
+        if (resCaps?.dati) {
+            applicaCapabilitiesUI(resCaps.dati);
+        }
+    } catch (e) {
+        console.warn('Impossibile caricare capabilities:', e);
+    }
+
+    const primoTabVisibile = Array.from(document.querySelectorAll('.tab-btn[data-tab]')).find(
+        (btn) => btn.style.display !== 'none'
+    );
+    if (primoTabVisibile?.dataset.tab) {
+        attivaTab(primoTabVisibile.dataset.tab);
+    }
+
+    await caricaTuttiDatiAdmin();
 }
 
 export function gestisciSessioneScaduta(
@@ -60,7 +113,7 @@ async function eseguiLogin() {
         );
         setToken(res.access_token);
         mostraVista('view_admin');
-        await caricaTuttiDatiAdmin();
+        await caricaWorkspaceDipendente();
     } catch (e) {
         if (err) err.textContent = e.message;
     }
@@ -84,8 +137,16 @@ window.addEventListener('shq:unauthorized', () => {
 });
 
 document.addEventListener('DOMContentLoaded', () => {
+    applicaTema(localStorage.getItem('shq_theme') || 'dark');
+
+    document.getElementById('btn_theme_toggle')?.addEventListener('click', () => {
+        const current = document.documentElement.getAttribute('data-theme') || 'dark';
+        applicaTema(current === 'dark' ? 'light' : 'dark');
+    });
+
     mostraVista('view_client');
     caricaCatalogoClienti();
+    inizializzaEventiClient();
 
     document.getElementById('btn_vista_clienti')?.addEventListener('click', () => {
         mostraVista('view_client');
@@ -95,7 +156,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn_vista_admin')?.addEventListener('click', async () => {
         if (getToken()) {
             mostraVista('view_admin');
-            await caricaTuttiDatiAdmin();
+            await caricaWorkspaceDipendente();
         } else {
             mostraVista('view_login');
         }
@@ -109,10 +170,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.querySelectorAll('.tab-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
             if (!btn.dataset.tab) return;
-            document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
-            document.querySelectorAll('.admin-panel').forEach((p) => p.classList.add('hidden'));
-            btn.classList.add('active');
-            document.getElementById(btn.dataset.tab)?.classList.remove('hidden');
+            attivaTab(btn.dataset.tab);
         });
     });
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set
+
 from pydantic import BaseModel
 
 from src.core.auth import CurrentUser
@@ -17,6 +18,7 @@ def _normalizza_ruolo(ruolo: Optional[str]) -> str:
 
 
 class AutonomyLevel(str, Enum):
+    """Livelli di autonomia operativa applicati dal Policy Enforcement Point (PEP)."""
     DENY = "DENY"
     AUTO_EXECUTE = "AUTO_EXECUTE"
     SINGLE_APPROVAL = "SINGLE_APPROVAL"
@@ -24,6 +26,7 @@ class AutonomyLevel(str, Enum):
 
 
 class PolicyRequest(BaseModel):
+    """Richiesta di autorizzazione valutata dal PDP prima dell'esecuzione di un tool."""
     user: CurrentUser
     agent_name: str
     tool_name: str
@@ -33,6 +36,7 @@ class PolicyRequest(BaseModel):
 
 
 class PolicyDecision(BaseModel):
+    """Esito deterministico restituito dal PDP."""
     allowed: bool
     autonomy_level: AutonomyLevel
     risk_score: str  # "BASSO", "MEDIO", "ALTO", "CRITICO"
@@ -42,6 +46,7 @@ class PolicyDecision(BaseModel):
 
 @dataclass(frozen=True)
 class ToolPolicyRule:
+    """Regola statica di default per singolo tool nella POLICY_MATRIX."""
     tool_name: str
     allowed_roles: Set[str]
     allowed_agents: Set[str]
@@ -50,6 +55,7 @@ class ToolPolicyRule:
     max_auto_amount: Optional[float] = None
 
 
+# Matrice di autorizzazione predefinita (base su cui opererà l'editor Admin nel Blocco 2)
 POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
     "calendar_read_freebusy": ToolPolicyRule(
         tool_name="calendar_read_freebusy",
@@ -81,6 +87,12 @@ POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
         allowed_agents={"Documenti", "Commerciale", "Contabilita", "minutes_agent"},
         base_autonomy=AutonomyLevel.SINGLE_APPROVAL,
     ),
+    "ticket_create": ToolPolicyRule(
+        tool_name="ticket_create",
+        allowed_roles={"admin", "manager", "operatore"},
+        allowed_agents={"Supporto", "ticket_resolution_agent", "minutes_agent"},
+        base_autonomy=AutonomyLevel.AUTO_EXECUTE,
+    ),
     "ticket_update": ToolPolicyRule(
         tool_name="ticket_update",
         allowed_roles={"admin", "manager", "operatore"},
@@ -111,7 +123,7 @@ POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
         tool_name="kb_index_document",
         allowed_roles={"admin", "manager"},
         allowed_agents={"Documenti", "minutes_agent", "Supervisor"},
-        allowed_departments={"Direzione", "Amministrazione", "Contabilità", "Assistenza Tecnica", "Commerciale", "Generale"},
+        allowed_departments={"Direzione", "Amministrazione", "Contabilità", "Assistenza Tecnica", "Commerciale", "Sicurezza", "Generale"},
         base_autonomy=AutonomyLevel.SINGLE_APPROVAL,
     ),
     "kb_delete_document": ToolPolicyRule(
@@ -120,16 +132,46 @@ POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
         allowed_agents={"Documenti", "Supervisor"},
         base_autonomy=AutonomyLevel.DUAL_APPROVAL,
     ),
+    # --- Regole dedicate al Reparto Sicurezza (SOC) ---
+    "security_audit_read": ToolPolicyRule(
+        tool_name="security_audit_read",
+        allowed_roles={"admin", "manager", "operatore"},
+        allowed_agents={"Sicurezza", "Supervisor"},
+        allowed_departments={"Sicurezza", "Direzione"},
+        base_autonomy=AutonomyLevel.AUTO_EXECUTE,
+    ),
+    "security_session_revoke": ToolPolicyRule(
+        tool_name="security_session_revoke",
+        allowed_roles={"admin", "manager"},
+        allowed_agents={"Sicurezza", "Supervisor"},
+        allowed_departments={"Sicurezza", "Direzione"},
+        base_autonomy=AutonomyLevel.SINGLE_APPROVAL,
+    ),
+    "security_account_unlock": ToolPolicyRule(
+        tool_name="security_account_unlock",
+        allowed_roles={"admin", "manager"},
+        allowed_agents={"Sicurezza", "Supervisor"},
+        allowed_departments={"Sicurezza", "Direzione"},
+        base_autonomy=AutonomyLevel.SINGLE_APPROVAL,
+    ),
+    "policy_matrix_write": ToolPolicyRule(
+        tool_name="policy_matrix_write",
+        allowed_roles={"admin"},
+        allowed_agents={"Supervisor", "Sicurezza"},
+        allowed_departments={"Direzione", "Sicurezza"},
+        base_autonomy=AutonomyLevel.DUAL_APPROVAL,
+    ),
 }
 
 
 class PolicyEngine:
-    """Policy Decision Point (PDP) deterministico per ruoli, agenti, reparti e parametri."""
+    """Policy Decision Point (PDP) deterministico con supporto multi-ruolo per reparto."""
 
     def __init__(self, rules: Optional[Dict[str, ToolPolicyRule]] = None) -> None:
         self.rules = rules or POLICY_MATRIX
 
     def evaluate(self, req: PolicyRequest) -> PolicyDecision:
+        # 1. Fail-closed: qualsiasi tool non censito viene negato di default
         rule = self.rules.get(req.tool_name)
         if not rule:
             return PolicyDecision(
@@ -140,18 +182,20 @@ class PolicyEngine:
                 matched_rule="DEFAULT_DENY_UNKNOWN_TOOL",
             )
 
-        ruolo_norm = _normalizza_ruolo(req.user.ruolo)
-        reparto_norm = (req.user.reparto or "").strip()
+        # 2. Controllo ruoli (unione di tutte le assegnazioni dell'utente)
+        assegnazioni = req.user.tutte_le_assegnazioni()
+        ruoli_utente = {_normalizza_ruolo(a.ruolo) for a in assegnazioni}
 
-        if ruolo_norm not in rule.allowed_roles:
+        if not (ruoli_utente & rule.allowed_roles):
             return PolicyDecision(
                 allowed=False,
                 autonomy_level=AutonomyLevel.DENY,
                 risk_score="ALTO",
-                reason=f"Ruolo '{req.user.ruolo}' non autorizzato per '{req.tool_name}'.",
+                reason=f"Ruoli '{sorted(ruoli_utente)}' non autorizzati per '{req.tool_name}'.",
                 matched_rule=f"{rule.tool_name}:ROLE_CHECK",
             )
 
+        # 3. Controllo agente invocante (impedisce che un agente usi tool fuori dominio)
         if req.agent_name not in rule.allowed_agents:
             return PolicyDecision(
                 allowed=False,
@@ -161,16 +205,24 @@ class PolicyEngine:
                 matched_rule=f"{rule.tool_name}:AGENT_CHECK",
             )
 
-        if ruolo_norm != "admin" and rule.allowed_departments is not None:
-            if reparto_norm not in rule.allowed_departments:
+        # 4. Controllo coppia (ruolo, reparto): evita escalation trasversale tra reparti
+        if "admin" not in ruoli_utente and rule.allowed_departments is not None:
+            coppia_valida = any(
+                _normalizza_ruolo(a.ruolo) in rule.allowed_roles
+                and (a.reparto or "").strip() in rule.allowed_departments
+                for a in assegnazioni
+            )
+            if not coppia_valida:
+                reparti_str = ", ".join(sorted({(a.reparto or "").strip() for a in assegnazioni}))
                 return PolicyDecision(
                     allowed=False,
                     autonomy_level=AutonomyLevel.DENY,
                     risk_score="ALTO",
-                    reason=f"Reparto '{req.user.reparto}' non abilitato per '{req.tool_name}'.",
+                    reason=f"Nessuna assegnazione (ruolo, reparto) valida tra [{reparti_str}] per '{req.tool_name}'.",
                     matched_rule=f"{rule.tool_name}:DEPT_CHECK",
                 )
 
+        # 5. Calcolo dinamico del livello di autonomia e del rischio
         autonomy = rule.base_autonomy
         risk = "BASSO" if autonomy == AutonomyLevel.AUTO_EXECUTE else "MEDIO"
         reason = "Operazione conforme alle policy RBAC e agente."

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="it">
+<html lang="it" data-theme="dark">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -7,270 +7,430 @@
     <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
-    <nav class="navbar glass">
-        <div class="brand">🛡️ Supervisor<span>HQ</span></div>
+    <!-- TOP NAVBAR GLOBALE -->
+    <nav class="navbar">
+        <div class="brand">
+            <span class="brand-dot"></span>
+            Supervisor<span>HQ</span>
+        </div>
         <div class="nav-actions">
-            <button id="btn_vista_clienti" class="btn btn-sm">Portale Clienti</button>
-            <button id="btn_vista_admin" class="btn btn-sm">Area Dipendenti</button>
-            <button id="btn_logout" class="btn btn-danger btn-sm hidden">Esci</button>
+            <button id="btn_theme_toggle" class="btn btn-ghost btn-sm" type="button" title="Cambia tema">☀️ Chiaro</button>
+            <button id="btn_vista_clienti" class="btn btn-sm" type="button">Portale Clienti</button>
+            <button id="btn_vista_admin" class="btn btn-primary btn-sm" type="button">Area Dipendenti</button>
+            <button id="btn_logout" class="btn btn-danger btn-sm hidden" type="button">Esci</button>
         </div>
     </nav>
 
-    <main class="container">
-        <!-- ================= VISTA CLIENTI ================= -->
-        <section id="view_client">
-            <div class="card glass">
-                <div class="card-header"><h2>📦 Catalogo Soluzioni Aziendali</h2></div>
-                <div id="grid_soluzioni_client" class="grid-cards"></div>
+    <!-- ================= VISTA CLIENTI ================= -->
+    <main id="view_client" class="container">
+        <!-- HERO + AZIONI RAPIDE -->
+        <section class="client-hero card">
+            <div class="hero-copy">
+                <span class="badge role-badge">Portale Self-Service AI</span>
+                <h1 class="hero-title">Come possiamo aiutarti oggi?</h1>
+                <p class="text-muted">
+                    Richiedi un preventivo, prenota una demo, apri una segnalazione tecnica o controlla lo stato dei tuoi ticket in tempo reale.
+                </p>
             </div>
-
-            <div class="card glass">
-                <div class="card-header"><h2>✉️ Invia una Richiesta al Supervisore AI</h2></div>
-                <div class="form-row">
-                    <input type="email" id="client_email" placeholder="La tua email (es. cliente@azienda.it)">
-                </div>
-                <div class="form-row">
-                    <textarea id="client_testo" rows="4" placeholder="Descrivi la tua richiesta (preventivo, fattura, appuntamento, supporto tecnico)..."></textarea>
-                </div>
-                <button id="btn_invia_pratica" class="btn btn-primary">Invia Richiesta</button>
-                <div id="client_esito" class="msg msg-ai hidden" style="margin-top: 16px; max-width: 100%;"></div>
+            <div class="quick-actions-grid">
+                <button class="quick-action-btn" type="button" data-quick="Vorrei un preventivo personalizzato per le vostre soluzioni aziendali (indicare numero licenze e dettagli).">
+                    <span>💼</span>
+                    <div><strong>Preventivo</strong><small>Licenze e piani su misura</small></div>
+                </button>
+                <button class="quick-action-btn" type="button" data-quick="Ho bisogno di assistenza tecnica per il seguente problema: ">
+                    <span>🛠️</span>
+                    <div><strong>Supporto Tecnico</strong><small>Apri o aggiorna un ticket</small></div>
+                </button>
+                <button class="quick-action-btn" type="button" data-quick="Vorrei prenotare una call dimostrativa. Le mie disponibilità sono: ">
+                    <span>📅</span>
+                    <div><strong>Prenota Demo</strong><small>Fissa una call in agenda</small></div>
+                </button>
+                <button class="quick-action-btn" type="button" data-quick="Vorrei informazioni sullo stato della mia fattura o richiedere una ricevuta PDF.">
+                    <span>💶</span>
+                    <div><strong>Fatturazione</strong><small>Pagamenti e ricevute</small></div>
+                </button>
             </div>
         </section>
 
-        <!-- ================= LOGIN ADMIN ================= -->
-        <section id="view_login" class="hidden">
-            <div class="card glass" style="max-width: 420px; margin: 60px auto;">
-                <div class="card-header"><h2>🔐 Accesso Dipendenti</h2></div>
-                <div class="form-row"><input type="text" id="login_user" placeholder="Username"></div>
-                <div class="form-row"><input type="password" id="login_pass" placeholder="Password"></div>
-                <button id="btn_do_login" class="btn btn-primary" style="width: 100%;">Accedi</button>
-                <p id="login_err" style="color: var(--danger); margin-top: 10px; font-size: 0.85rem;"></p>
+        <!-- CATALOGO SOLUZIONI -->
+        <section class="card">
+            <div class="card-header">
+                <h2>Catalogo Soluzioni Aziendali</h2>
+                <span class="text-muted small-text">Seleziona una soluzione per precompilare la richiesta</span>
             </div>
+            <div id="grid_soluzioni_client" class="grid-cards"></div>
         </section>
 
-        <!-- ================= AREA DIPENDENTI ================= -->
-        <section id="view_admin" class="hidden">
-            <!-- STATO ACCOUNT GOOGLE MULTI-UTENTE -->
-            <div class="glass" style="padding: 14px 20px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
-                <div style="display: flex; align-items: center; gap: 10px;">
+        <!-- GRIGLIA 2 COLONNE: INVIO PRATICA + STATO TICKET -->
+        <div class="client-split-grid">
+            <!-- MODULO INVIO RICHIESTA -->
+            <section id="client_form_card" class="card">
+                <div class="card-header">
+                    <h2>Invia una Richiesta al Supervisore AI</h2>
+                </div>
+                <div class="form-row">
+                    <input type="email" id="client_email" placeholder="La tua email aziendale (es. cliente@azienda.it)">
+                </div>
+                <div class="form-row">
+                    <textarea id="client_testo" rows="5" placeholder="Descrivi la tua richiesta (preventivo, fattura, appuntamento, supporto tecnico)..."></textarea>
+                </div>
+                <div class="toolbar-inline">
+                    <button id="btn_invia_pratica" class="btn btn-primary" type="button">Invia Richiesta</button>
+                    <button id="btn_pulisci_pratica" class="btn btn-sm" type="button">Pulisci</button>
+                </div>
+
+                <!-- ESITO STRUTTURATO -->
+                <div id="client_esito" class="client-result-box hidden"></div>
+
+                <!-- CRONOLOGIA SESSIONE -->
+                <div id="client_history_wrap" class="client-history hidden">
+                    <h3 class="small-heading">Richieste inviate in questa sessione</h3>
+                    <div id="client_history_list" class="history-stack"></div>
+                </div>
+            </section>
+
+            <!-- TRACCIAMENTO TICKET DEL CLIENTE -->
+            <section class="card">
+                <div class="card-header">
+                    <h2>I Miei Ticket di Assistenza</h2>
+                </div>
+                <p class="text-muted small-text" style="margin-bottom: 12px;">
+                    Inserisci la tua email per verificare lo stato delle segnalazioni aperte.
+                </p>
+                <div class="form-row">
+                    <input type="email" id="client_lookup_email" placeholder="Email usata per i ticket">
+                    <button id="btn_cerca_ticket_cliente" class="btn btn-primary btn-shrink" type="button">Verifica</button>
+                </div>
+                <div id="client_tickets_list" class="client-tickets-stack">
+                    <p class="table-empty">Nessuna ricerca effettuata.</p>
+                </div>
+            </section>
+        </div>
+    </main>
+
+    <!-- ================= LOGIN DIPENDENTI ================= -->
+    <main id="view_login" class="container hidden">
+        <div class="card login-card">
+            <div class="card-header">
+                <h2>Accesso Area Dipendenti</h2>
+            </div>
+            <div class="form-row">
+                <input type="text" id="login_user" placeholder="Username">
+            </div>
+            <div class="form-row">
+                <input type="password" id="login_pass" placeholder="Password">
+            </div>
+            <button id="btn_do_login" class="btn btn-primary btn-block" type="button">Accedi</button>
+            <p id="login_err" class="form-error"></p>
+        </div>
+    </main>
+
+    <!-- ================= AREA DIPENDENTI (APP SHELL + SIDEBAR + BENTO) ================= -->
+    <section id="view_admin" class="app-shell hidden">
+        <!-- SIDEBAR -->
+        <aside class="sidebar">
+            <div class="sidebar-group">
+                <span class="sidebar-label">Operativo</span>
+                <button class="side-link tab-btn active" data-tab="tab_inbox" data-module="inbox" data-title="Inbox AI & Smistamento" type="button">
+                    <span>📥</span> Inbox AI
+                </button>
+                <button class="side-link tab-btn" data-tab="tab_ticket" data-module="ticket" data-title="Ticket Assistenza Tecnica" type="button">
+                    <span>🛠️</span> Ticket
+                </button>
+                <button class="side-link tab-btn" data-tab="tab_fatture" data-module="fatture" data-title="Registro Contabile & Fatture" type="button">
+                    <span>💰</span> Fatture
+                </button>
+                <button class="side-link tab-btn" data-tab="tab_catalogo" data-module="catalogo" data-title="Catalogo Soluzioni" type="button">
+                    <span>📦</span> Catalogo
+                </button>
+                <button class="side-link tab-btn" data-tab="tab_chat" data-module="chat_ai" data-title="Assistente Interno AI" type="button">
+                    <span>💬</span> Chat Interna
+                </button>
+                <a href="/verbali" class="side-link tab-btn" data-module="verbali">
+                    <span>📝</span> Workspace Verbali
+                </a>
+            </div>
+
+            <div class="sidebar-group" data-module="security_siem">
+                <span class="sidebar-label">Sicurezza & SOC</span>
+                <button class="side-link tab-btn" data-tab="tab_sicurezza" data-module="security_siem" data-title="Sicurezza & Mini-SIEM" type="button">
+                    <span>🛡️</span> Mini-SIEM
+                </button>
+            </div>
+
+            <div class="sidebar-group" data-module="users_roles_admin">
+                <span class="sidebar-label">Amministrazione</span>
+                <button class="side-link tab-btn" data-tab="tab_admin_utenti" data-module="users_roles_admin" data-title="Gestione Utenti & Ruoli" type="button">
+                    <span>⚙️</span> Gestione Utenti
+                </button>
+            </div>
+
+            <div class="sidebar-footer">
+                <div class="sidebar-label">Ruoli Attivi</div>
+                <div id="user-roles-badges" class="roles-stack"></div>
+            </div>
+        </aside>
+
+        <!-- AREA CONTENUTO PRINCIPALE -->
+        <div class="app-main">
+            <!-- TOPBAR COMPATTA CON STATO GOOGLE -->
+            <header class="app-topbar">
+                <div>
+                    <h1 id="active_section_title" class="topbar-title">Inbox AI & Smistamento</h1>
+                    <span id="google_status_email" class="text-muted small-text"></span>
+                </div>
+                <div class="topbar-right">
                     <span id="google_status_badge" class="badge badge-warn">Verifica Google...</span>
-                    <span id="google_status_email" style="font-size: 0.9rem; color: var(--text-muted);"></span>
+                    <button id="btn_collega_google" class="btn btn-sm" type="button">Collega Google</button>
                 </div>
-                <button id="btn_collega_google" class="btn btn-primary btn-sm">🔗 Collega Account Google</button>
-            </div>
+            </header>
 
-            <!-- BARRA KPI IN TEMPO REALE -->
-            <div class="kpi-grid">
-                <div class="glass kpi-card">
-                    <span class="kpi-label">🛠️ Ticket Aperti</span>
+            <!-- BENTO GRID KPI REALI (SOLO DATI LIVE DEI REPARTI AUTORIZZATI) -->
+            <div class="bento-grid">
+                <div class="bento-card" data-module="ticket">
+                    <div class="bento-top">
+                        <span class="kpi-label">Ticket Aperti</span>
+                        <span class="bento-icon">🛠️</span>
+                    </div>
                     <span id="kpi_ticket_aperti" class="kpi-value warn">0</span>
                     <span id="kpi_ticket_sub" class="kpi-sub">0 in lavorazione</span>
                 </div>
-                <div class="glass kpi-card">
-                    <span class="kpi-label">📄 Fatture da Pagare</span>
+
+                <div class="bento-card" data-module="fatture">
+                    <div class="bento-top">
+                        <span class="kpi-label">Fatture da Pagare</span>
+                        <span class="bento-icon">📄</span>
+                    </div>
                     <span id="kpi_fatture_aperte" class="kpi-value err">0</span>
                     <span id="kpi_fatture_residuo" class="kpi-sub">€ 0.00 residui</span>
                 </div>
-                <div class="glass kpi-card">
-                    <span class="kpi-label">💰 Totale Incassato</span>
+
+                <div class="bento-card" data-module="fatture">
+                    <div class="bento-top">
+                        <span class="kpi-label">Totale Incassato</span>
+                        <span class="bento-icon">💶</span>
+                    </div>
                     <span id="kpi_totale_incassato" class="kpi-value ok">€ 0.00</span>
                     <span id="kpi_fatture_pagate" class="kpi-sub">0 fatture saldate</span>
                 </div>
-            </div>
 
-            <div class="admin-tabs">
-                <button class="btn tab-btn active" data-tab="tab_inbox">📧 Inbox AI</button>
-                <button class="btn tab-btn" data-tab="tab_ticket">🛠️ Ticket</button>
-                <button class="btn tab-btn" data-tab="tab_fatture">💰 Fatture</button>
-                <button class="btn tab-btn" data-tab="tab_catalogo">📦 Catalogo</button>
-                <button class="btn tab-btn" data-tab="tab_chat">🤖 Chat Interna</button>
-                <a href="/verbali" class="btn tab-btn" style="text-decoration:none;">📝 Workspace Verbali ↗</a>
+                <div class="bento-card bento-accent" data-module="security_siem">
+                    <div class="bento-top">
+                        <span class="kpi-label">Postura Sicurezza (SIEM)</span>
+                        <span class="bento-icon">🛡️</span>
+                    </div>
+                    <div class="bento-mini-stats">
+                        <div><strong id="kpi_sec_totale">0</strong><span>Eventi</span></div>
+                        <div><strong id="kpi_sec_alto" class="text-err">0</strong><span>Alto</span></div>
+                        <div><strong id="kpi_sec_dlp" class="text-warn">0</strong><span>DLP</span></div>
+                    </div>
+                </div>
             </div>
 
             <!-- TAB INBOX -->
-            <div id="tab_inbox" class="card glass admin-panel">
+            <div id="tab_inbox" class="card admin-panel" data-module="inbox">
                 <div class="card-header">
-                    <h2>📧 Posta in Arrivo & Smistamento AI</h2>
-                    <button id="btn_sync_inbox" class="btn btn-primary btn-sm">🔄 Sincronizza Gmail</button>
+                    <h2>Posta in Arrivo & Smistamento AI</h2>
+                    <button id="btn_sync_inbox" class="btn btn-primary btn-sm" type="button">Sincronizza Gmail</button>
                 </div>
                 <div class="table-wrap">
                     <table>
-                        <thead><tr><th>Mittente / Oggetto</th><th>Reparto AI</th><th>Esito AI</th><th>Azioni</th></tr></thead>
+                        <thead>
+                            <tr>
+                                <th>Mittente / Oggetto</th>
+                                <th>Reparto AI</th>
+                                <th>Esito AI</th>
+                                <th>Azioni</th>
+                            </tr>
+                        </thead>
                         <tbody id="tbody_inbox"></tbody>
                     </table>
                 </div>
             </div>
 
             <!-- TAB TICKET -->
-            <div id="tab_ticket" class="card glass admin-panel hidden">
+            <div id="tab_ticket" class="card admin-panel hidden" data-module="ticket">
                 <div class="card-header">
-                    <h2>🛠️ Ticket Assistenza Tecnica</h2>
-                    <div style="display:flex; gap:10px;">
-                        <select id="filtro_ticket" style="width:auto;">
+                    <h2>Ticket Assistenza Tecnica</h2>
+                    <div class="toolbar-inline">
+                        <select id="filtro_ticket" class="select-compact">
                             <option value="TUTTI">Tutti</option>
                             <option value="APERTO">Aperti</option>
                             <option value="IN_LAVORAZIONE">In lavorazione</option>
                             <option value="CHIUSO">Chiusi</option>
                         </select>
-                        <button id="btn_refresh_ticket" class="btn btn-sm">🔄 Aggiorna</button>
+                        <button id="btn_refresh_ticket" class="btn btn-sm" type="button">Aggiorna</button>
                     </div>
                 </div>
                 <div class="table-wrap">
                     <table>
-                        <thead><tr><th>Codice</th><th>Cliente</th><th>Problema</th><th>Priorità</th><th>Stato</th><th>Azioni</th></tr></thead>
+                        <thead>
+                            <tr>
+                                <th>Codice</th>
+                                <th>Cliente</th>
+                                <th>Problema</th>
+                                <th>Priorità</th>
+                                <th>Stato</th>
+                                <th>Azioni</th>
+                            </tr>
+                        </thead>
                         <tbody id="tbody_ticket"></tbody>
                     </table>
                 </div>
             </div>
 
             <!-- TAB FATTURE -->
-            <div id="tab_fatture" class="card glass admin-panel hidden">
+            <div id="tab_fatture" class="card admin-panel hidden" data-module="fatture">
                 <div class="card-header">
-                    <h2>💰 Registro Contabile</h2>
-                    <div style="display:flex; gap:8px;">
-                        <input type="number" id="nuova_fattura_importo" placeholder="Importo €" style="width:130px;">
-                        <button id="btn_crea_fattura" class="btn btn-primary btn-sm">+ Emetti</button>
+                    <h2>Registro Contabile</h2>
+                    <div class="toolbar-inline" data-tool="emetti_fattura">
+                        <input type="number" id="nuova_fattura_importo" placeholder="Importo €" class="input-compact">
+                        <button id="btn_crea_fattura" class="btn btn-primary btn-sm" type="button">+ Emetti</button>
                     </div>
                 </div>
                 <div class="table-wrap">
                     <table>
-                        <thead><tr><th>Numero</th><th>Importo</th><th>Stato</th><th>Azioni</th></tr></thead>
+                        <thead>
+                            <tr>
+                                <th>Numero</th>
+                                <th>Importo</th>
+                                <th>Stato</th>
+                                <th>Azioni</th>
+                            </tr>
+                        </thead>
                         <tbody id="tbody_fatture"></tbody>
                     </table>
                 </div>
             </div>
 
             <!-- TAB CATALOGO -->
-            <div id="tab_catalogo" class="card glass admin-panel hidden">
-                <div class="card-header"><h2>📦 Gestione Catalogo Soluzioni</h2></div>
-                <div class="form-row">
-                    <input type="text" id="sol_titolo" placeholder="Titolo soluzione">
-                    <input type="text" id="sol_prezzo" placeholder="Prezzo (es. € 299 / mese)">
-                    <input type="text" id="sol_icona" placeholder="Icona (es. 🚀)" value="🚀" style="max-width:90px;">
+            <div id="tab_catalogo" class="card admin-panel hidden" data-module="catalogo">
+                <div class="card-header">
+                    <h2>Gestione Catalogo Soluzioni</h2>
                 </div>
-                <div class="form-row">
-                    <input type="text" id="sol_desc" placeholder="Descrizione breve">
-                    <input type="text" id="sol_prompt" placeholder="Prompt precompilato per il cliente">
-                    <button id="btn_crea_soluzione" class="btn btn-primary" style="flex:0 0 auto;">+ Aggiungi</button>
+                <div data-tool="gestisci_catalogo">
+                    <div class="form-row">
+                        <input type="text" id="sol_titolo" placeholder="Titolo soluzione">
+                        <input type="text" id="sol_prezzo" placeholder="Prezzo (es. € 299 / mese)">
+                        <input type="text" id="sol_icona" placeholder="Tag / Icona" value="CORE" class="input-short">
+                    </div>
+                    <div class="form-row">
+                        <input type="text" id="sol_desc" placeholder="Descrizione breve">
+                        <input type="text" id="sol_prompt" placeholder="Prompt precompilato per il cliente">
+                        <button id="btn_crea_soluzione" class="btn btn-primary btn-shrink" type="button">+ Aggiungi</button>
+                    </div>
                 </div>
-                <div class="table-wrap" style="margin-top:16px;">
+                <div class="table-wrap">
                     <table>
-                        <thead><tr><th>Soluzione</th><th>Prezzo</th><th>Azioni</th></tr></thead>
+                        <thead>
+                            <tr>
+                                <th>Soluzione</th>
+                                <th>Prezzo</th>
+                                <th>Azioni</th>
+                            </tr>
+                        </thead>
                         <tbody id="tbody_catalogo"></tbody>
                     </table>
                 </div>
             </div>
 
             <!-- TAB CHAT INTERNA -->
-            <div id="tab_chat" class="card glass admin-panel hidden">
-                <div class="card-header"><h2>🤖 Assistente Interno AI (Dati Live)</h2></div>
+            <div id="tab_chat" class="card admin-panel hidden" data-module="chat_ai">
+                <div class="card-header">
+                    <h2>Assistente Interno AI (Dati Live)</h2>
+                </div>
                 <div class="chips">
-                    <button class="btn btn-sm chip-chat" data-q="Quali ticket di assistenza sono ancora aperti o critici?">🛠️ Ticket aperti</button>
-                    <button class="btn btn-sm chip-chat" data-q="Quali fatture risultano ancora da pagare?">💰 Fatture aperte</button>
-                    <button class="btn btn-sm chip-chat" data-q="Quali appuntamenti abbiamo in agenda?">📅 Prossimi eventi</button>
+                    <button class="btn btn-sm chip-chat" data-q="Quali ticket di assistenza sono ancora aperti o critici?" type="button">Ticket aperti</button>
+                    <button class="btn btn-sm chip-chat" data-q="Quali fatture risultano ancora da pagare?" type="button">Fatture aperte</button>
+                    <button class="btn btn-sm chip-chat" data-q="Quali appuntamenti abbiamo in agenda?" type="button">Prossimi eventi</button>
                 </div>
                 <div id="chat_box" class="chat-box"></div>
-                <div class="form-row" style="margin-bottom:0;">
+                <div class="form-row form-row-tight">
                     <input type="text" id="chat_input" placeholder="Chiedi qualcosa su inbox, fatture, ticket o agenda...">
-                    <button id="btn_send_chat" class="btn btn-primary" style="flex:0 0 auto;">Invia</button>
+                    <button id="btn_send_chat" class="btn btn-primary btn-shrink" type="button">Invia</button>
                 </div>
             </div>
 
-            <!-- DASHBOARD SICUREZZA -->
-            <section class="glass" style="padding:20px; border-radius:14px; margin-top:20px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; flex-wrap:wrap; gap:8px;">
-                <h3>🛡️ Sicurezza & Audit Log (Mini-SIEM)</h3>
-                <div style="display:flex; gap:8px;">
-                    <button id="btn_export_audit_csv" class="btn btn-sm">📥 CSV</button>
-                    <button id="btn_export_audit_json" class="btn btn-sm">📥 JSON</button>
-                    <button id="btn_refresh_audit" class="btn btn-sm">🔄 Aggiorna Log</button>
-                </div>
-            </div>
-
-            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:12px; margin-bottom:16px;">
-                <div class="glass" style="padding:12px; border-radius:10px;">
-                    <div style="font-size:0.75rem; color:var(--text-muted);">EVENTI INTERCETTATI</div>
-                    <strong id="kpi_sec_totale" style="font-size:1.4rem;">0</strong>
-                </div>
-                <div class="glass" style="padding:12px; border-radius:10px;">
-                    <div style="font-size:0.75rem; color:var(--text-muted);">RISCHIO ALTO</div>
-                    <strong id="kpi_sec_alto" style="font-size:1.4rem; color:var(--danger, #ff006e);">0</strong>
-                </div>
-                <div class="glass" style="padding:12px; border-radius:10px;">
-                    <div style="font-size:0.75rem; color:var(--text-muted);">VIOLAZIONI DLP</div>
-                    <strong id="kpi_sec_dlp" style="font-size:1.4rem; color:var(--warning, #ffbe0b);">0</strong>
-                </div>
-            </div>
-
-            <div style="overflow-x:auto;">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Timestamp</th>
-                            <th>Modulo</th>
-                            <th>Rischio</th>
-                            <th>Contesto</th>
-                            <th>Dettaglio</th>
-                        </tr>
-                    </thead>
-                    <tbody id="tbody_audit_sicurezza">
-                        <tr><td colspan="5" style="text-align:center; color:var(--text-muted);">Caricamento...</td></tr>
-                    </tbody>
-                </table>
-            </div>
-        </section>
-            <!-- TAB VERBALI -->
-            <div id="tab_verbali" class="card glass admin-panel hidden">
+            <!-- TAB SICUREZZA & MINI-SIEM -->
+            <div id="tab_sicurezza" class="card admin-panel audit-section hidden" data-module="security_siem">
                 <div class="card-header">
-                    <h2>📝 Analisi Verbali di Riunione</h2>
-                    <button id="btn_refresh_verbali" class="btn btn-sm">🔄 Aggiorna</button>
+                    <h2>Sicurezza & Audit Log (Mini-SIEM)</h2>
+                    <div class="toolbar-inline">
+                        <button id="btn_export_audit_csv" class="btn btn-sm" type="button">Export CSV</button>
+                        <button id="btn_export_audit_json" class="btn btn-sm" type="button">Export JSON</button>
+                        <button id="btn_refresh_audit" class="btn btn-sm" type="button">Aggiorna Log</button>
+                    </div>
                 </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Timestamp</th>
+                                <th>Modulo</th>
+                                <th>Rischio</th>
+                                <th>Contesto</th>
+                                <th>Dettaglio</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tbody_audit_sicurezza">
+                            <tr>
+                                <td colspan="5" class="table-empty">Caricamento...</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
 
-                <div class="form-row" style="align-items: center;">
+            <!-- TAB PANNELLO ADMIN: GESTIONE UTENTI & MULTI-RUOLO -->
+            <div id="tab_admin_utenti" class="card admin-panel hidden" data-module="users_roles_admin">
+                <div class="card-header">
+                    <h2>Pannello Admin — Gestione Utenti e Ruoli Multipli</h2>
+                </div>
+                <div id="admin-users-container" class="table-wrap"></div>
+            </div>
+
+            <!-- TAB VERBALI (COMPATIBILITÀ) -->
+            <div id="tab_verbali" class="card admin-panel hidden" data-module="verbali">
+                <div class="card-header">
+                    <h2>Analisi Verbali di Riunione</h2>
+                    <button id="btn_refresh_verbali" class="btn btn-sm" type="button">Aggiorna</button>
+                </div>
+                <div class="form-row form-row-align-center">
                     <input type="file" id="verbale_file" accept=".pdf,.docx,.txt,.md">
-                    <button id="btn_upload_verbale" class="btn btn-primary btn-sm" style="flex:0 0 auto;">📤 Carica File</button>
+                    <button id="btn_upload_verbale" class="btn btn-primary btn-sm btn-shrink" type="button">Carica File</button>
                 </div>
-
                 <div class="form-row">
                     <textarea id="verbale_testo" rows="4" placeholder="Oppure incolla qui il testo del verbale di riunione..."></textarea>
                 </div>
-                <button id="btn_analizza_verbale" class="btn btn-primary btn-sm" style="margin-bottom: 20px;">🤖 Analizza Verbale</button>
-
-                <!-- ARCHIVIO VERBALI CARICATI -->
-                <div style="margin: 24px 0;">
-                    <div class="card-header" style="padding-bottom: 10px; margin-bottom: 12px;">
-                        <h3 style="margin: 0; font-size: 1.05rem;">📚 Archivio Verbali Caricati</h3>
-                        <input type="text" id="filtro_verbali" placeholder="Cerca per titolo o fonte..." style="max-width: 240px;">
+                <button id="btn_analizza_verbale" class="btn btn-primary btn-sm section-action" type="button">Analizza Verbale</button>
+                <div class="archive-block">
+                    <div class="card-header">
+                        <h3>Archivio Verbali Caricati</h3>
+                        <input type="text" id="filtro_verbali" placeholder="Cerca per titolo o fonte..." class="input-filter">
                     </div>
                     <div class="table-wrap">
                         <table>
                             <thead>
                                 <tr>
-                                    <th>Data</th>
-                                    <th>Titolo</th>
-                                    <th>Fonte</th>
-                                    <th>Autore</th>
-                                    <th>Azioni</th>
-                                    <th>Gestione</th>
+                                    <th>Data</th><th>Titolo</th><th>Fonte</th><th>Autore</th><th>Azioni</th><th>Gestione</th>
                                 </tr>
                             </thead>
                             <tbody id="tbody_archivio_verbali"></tbody>
                         </table>
                     </div>
-                    <div id="verbale_anteprima" class="glass hidden" style="margin-top: 12px; padding: 14px; border-radius: 10px;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                    <div id="verbale_anteprima" class="card preview-box hidden">
+                        <div class="preview-header">
                             <strong id="anteprima_titolo"></strong>
-                            <button id="btn_chiudi_anteprima" class="btn btn-sm">✕ Chiudi</button>
+                            <button id="btn_chiudi_anteprima" class="btn btn-sm" type="button">Chiudi</button>
                         </div>
-                        <pre id="anteprima_testo" style="white-space: pre-wrap; font-family: inherit; font-size: 0.88rem; color: var(--text-muted); margin: 0; max-height: 260px; overflow-y: auto;"></pre>
+                        <pre id="anteprima_testo" class="preview-content"></pre>
                     </div>
                 </div>
-
-                <h3 style="margin: 0 0 12px 0; font-size: 1.05rem;">⚡ Azioni Estratte (Human-in-the-Loop)</h3>
-                <div id="lista_verbali" style="display: flex; flex-direction: column; gap: 16px;"></div>
+                <h3 class="subsection-title">Azioni Estratte (Human-in-the-Loop)</h3>
+                <div id="lista_verbali" class="verbali-stack"></div>
             </div>
-        </section>
-    </main>
+        </div>
+    </section>
 
     <script type="module" src="/static/js/main.js"></script>
 </body>
