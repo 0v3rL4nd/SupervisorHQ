@@ -3,7 +3,7 @@ import hmac
 import json
 import os
 import sqlite3
-from typing import Optional
+from typing import Optional, Any
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DB_PATH = os.getenv("SUPERVISOR_DB_PATH", os.path.join(BASE_DIR, "supervisorhq.db"))
@@ -582,3 +582,28 @@ def statistiche_sicurezza() -> dict:
         return {"totale_eventi": totale, "rischio_alto": alto, "violazioni_dlp": dlp}
     finally:
         conn.close()
+
+
+def lista_tutti_ticket() -> list[dict[str, Any]]:
+    """Restituisce tutti i ticket di assistenza presenti su SQLite."""
+    try:
+        with get_connection() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT
+                    id,
+                    codice_ticket,
+                    email_cliente,
+                    problema,
+                    priorita,
+                    stato,
+                    data_creazione,
+                    data_aggiornamento
+                FROM ticket
+                ORDER BY id DESC
+                """
+            ).fetchall()
+            return [dict(row) for row in rows]
+    except sqlite3.OperationalError:
+        return []

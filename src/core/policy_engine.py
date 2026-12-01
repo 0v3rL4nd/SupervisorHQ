@@ -93,6 +93,25 @@ POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
         allowed_agents={"minutes_agent", "Catalogo", "Contabilita"},
         base_autonomy=AutonomyLevel.DUAL_APPROVAL,
     ),
+    "kb_search_rbac": ToolPolicyRule(
+            tool_name="kb_search_rbac",
+            allowed_roles={"admin", "manager", "operatore"},
+            allowed_agents={"Supervisor", "Documenti", "Supporto", "Commerciale", "Contabilita", "minutes_agent"},
+            base_autonomy=AutonomyLevel.AUTO_EXECUTE,
+    ),
+    "kb_index_document": ToolPolicyRule(
+        tool_name="kb_index_document",
+        allowed_roles={"admin", "manager"},
+        allowed_agents={"Documenti", "minutes_agent", "Supervisor"},
+        allowed_departments={"Direzione", "Amministrazione", "Contabilità", "Assistenza Tecnica", "Commerciale", "Generale"},
+        base_autonomy=AutonomyLevel.SINGLE_APPROVAL,
+    ),
+    "kb_delete_document": ToolPolicyRule(
+        tool_name="kb_delete_document",
+        allowed_roles={"admin"},
+        allowed_agents={"Documenti", "Supervisor"},
+        base_autonomy=AutonomyLevel.DUAL_APPROVAL,
+    ),
 }
 
 

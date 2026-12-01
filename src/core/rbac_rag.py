@@ -1,0 +1,470 @@
+from __future__ import annotations
+
+import json
+import math
+import re
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any, Callable, Iterable, Optional
+
+import ollama
+from pydantic import BaseModel
+
+from src.core.auth import CurrentUser
+from src.core.database import get_connection, registra_evento_sicurezza
+from src.core.security_guard import analizza_sicurezza_testo
+
+RUOLI_VALIDI = {"admin", "manager", "operatore"}
+CLASSIFICAZIONI_VALIDE = {"PUBBLICO", "INTERNO", "RISERVATO"}
+EMBEDDING_MODEL_DEFAULT = "nomic-embed-text"
+
+
+class RagChunkResult(BaseModel):
+    chunk_id: int
+    document_id: int
+    nome_file: str
+    titolo: str
+    classification: str
+    chunk_index: int
+    score: float
+    content: str
+
+
+class RagIngestResult(BaseModel):
+    document_id: int
+    nome_file: str
+    titolo: str
+    classification: str
+    allowed_roles: list[str]
+    allowed_departments: list[str]
+    chunks_indexed: int
+
+
+def init_rag_tables(conn: sqlite3.Connection) -> None:
+    """Crea le tabelle per documenti indicizzati e chunk con metadati RBAC."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kb_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome_file TEXT UNIQUE NOT NULL,
+            titolo TEXT NOT NULL,
+            classification TEXT NOT NULL DEFAULT 'INTERNO',
+            allowed_roles_json TEXT NOT NULL,
+            allowed_departments_json TEXT NOT NULL,
+            uploaded_by TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kb_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id INTEGER NOT NULL REFERENCES kb_documents(id) ON DELETE CASCADE,
+            chunk_index INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            embedding_json TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_kb_chunks_doc ON kb_chunks(document_id)")
+    conn.commit()
+
+
+def _normalizza_ruoli(roles: Optional[Iterable[str]], uploader: CurrentUser) -> list[str]:
+    if not roles:
+        if uploader.ruolo == "admin":
+            return ["admin", "manager", "operatore"]
+        if uploader.ruolo == "manager":
+            return ["admin", "manager"]
+        return ["admin", uploader.ruolo]
+
+    puliti = sorted({r.strip().lower() for r in roles if r and r.strip().lower() in RUOLI_VALIDI})
+    if "admin" not in puliti:
+        puliti.append("admin")
+    return sorted(set(puliti))
+
+
+def _normalizza_reparti(departments: Optional[Iterable[str]], uploader: CurrentUser) -> list[str]:
+    if not departments:
+        if uploader.ruolo == "admin":
+            return ["*"]
+        return [uploader.reparto or "Generale"]
+
+    puliti = [d.strip() for d in departments if d and d.strip()]
+    if not puliti:
+        return [uploader.reparto or "Generale"]
+    if "*" in puliti:
+        return ["*"]
+    return sorted(set(puliti))
+
+
+def _normalizza_classificazione(classification: Optional[str]) -> str:
+    c = (classification or "INTERNO").strip().upper()
+    return c if c in CLASSIFICAZIONI_VALIDE else "INTERNO"
+
+
+def chunk_testo(testo: str, max_chars: int = 700, overlap: int = 100) -> list[str]:
+    """Suddivide il testo in chunk ordinati rispettando i confini di riga/frase quando possibile."""
+    pulito = (testo or "").strip()
+    if not pulito:
+        return []
+    if len(pulito) <= max_chars:
+        return [pulito]
+
+    chunks: list[str] = []
+    start = 0
+    length = len(pulito)
+    step = max(1, max_chars - max(0, overlap))
+
+    while start < length:
+        end = min(length, start + max_chars)
+        if end < length:
+            sep = pulito.rfind("\n", start + step // 2, end)
+            if sep == -1:
+                sep = pulito.rfind(". ", start + step // 2, end)
+            if sep != -1 and sep > start:
+                end = sep + 1
+
+        pezzo = pulito[start:end].strip()
+        if pezzo:
+            chunks.append(pezzo)
+        if end >= length:
+            break
+        start = max(start + 1, end - overlap) if overlap > 0 else end
+
+    return chunks
+
+
+def _default_embed_fn(text: str) -> Optional[list[float]]:
+    try:
+        resp = ollama.embed(model=EMBEDDING_MODEL_DEFAULT, input=text)
+        embeddings = resp.get("embeddings") if isinstance(resp, dict) else getattr(resp, "embeddings", None)
+        if embeddings and isinstance(embeddings[0], list):
+            return [float(x) for x in embeddings[0]]
+    except Exception:
+        return None
+    return None
+
+
+def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _lexical_score(query: str, content: str) -> float:
+    q_tokens = {t for t in re.findall(r"\w+", query.lower()) if len(t) > 1}
+    if not q_tokens:
+        return 0.0
+    c_tokens = re.findall(r"\w+", content.lower())
+    if not c_tokens:
+        return 0.0
+    c_set = set(c_tokens)
+    overlap = len(q_tokens & c_set)
+    return round(overlap / len(q_tokens), 4)
+
+
+def utente_ha_accesso_documento(
+    user: CurrentUser,
+    allowed_roles: list[str],
+    allowed_departments: list[str],
+) -> bool:
+    """Valuta in modo deterministico se CurrentUser può leggere un documento della KB."""
+    ruolo = (user.ruolo or "").strip().lower()
+    reparto = (user.reparto or "").strip()
+
+    if ruolo not in {r.lower() for r in allowed_roles}:
+        return False
+
+    if ruolo == "admin":
+        return True
+
+    depts = {d.strip() for d in allowed_departments}
+    if "*" in depts:
+        return True
+
+    return bool(reparto) and reparto in depts
+
+
+def indicizza_documento_rbac(
+    *,
+    nome_file: str,
+    titolo: str,
+    testo: str,
+    user: CurrentUser,
+    classification: str = "INTERNO",
+    allowed_roles: Optional[Iterable[str]] = None,
+    allowed_departments: Optional[Iterable[str]] = None,
+    embed_fn: Optional[Callable[[str], Optional[list[float]]]] = None,
+    security_check_fn: Optional[Callable[[str, str], dict[str, Any]]] = None,
+    log_fn: Callable[..., None] = registra_evento_sicurezza,
+) -> RagIngestResult:
+    """Scansiona, suddivide e indicizza un documento con metadati RBAC su SQLite."""
+    if not testo or not testo.strip():
+        raise ValueError("Il testo del documento è vuoto.")
+
+    checker = security_check_fn or analizza_sicurezza_testo
+    check = checker(testo, f"rag_ingest:{nome_file}")
+    if not check.get("sicuro", False):
+        raise PermissionError(
+            f"Documento '{nome_file}' bloccato dal Semantic Firewall: {check.get('motivo', 'rischio rilevato')}"
+        )
+
+    roles_norm = _normalizza_ruoli(allowed_roles, user)
+    depts_norm = _normalizza_reparti(allowed_departments, user)
+    class_norm = _normalizza_classificazione(classification)
+    chunks = chunk_testo(testo)
+    if not chunks:
+        raise ValueError("Nessun chunk generato dal documento.")
+
+    embedder = embed_fn or _default_embed_fn
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    with get_connection() as conn:
+        init_rag_tables(conn)
+        conn.execute("DELETE FROM kb_documents WHERE nome_file = ?", (nome_file,))
+        cur = conn.execute(
+            """
+            INSERT INTO kb_documents (
+                nome_file, titolo, classification, allowed_roles_json,
+                allowed_departments_json, uploaded_by, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                nome_file,
+                titolo.strip() or nome_file,
+                class_norm,
+                json.dumps(roles_norm),
+                json.dumps(depts_norm),
+                user.username,
+                now_iso,
+            ),
+        )
+        doc_id = int(cur.lastrowid)
+
+        for idx, chunk_text in enumerate(chunks):
+            emb = embedder(chunk_text)
+            emb_json = json.dumps(emb) if emb else None
+            conn.execute(
+                """
+                INSERT INTO kb_chunks (document_id, chunk_index, content, embedding_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (doc_id, idx, chunk_text, emb_json),
+            )
+        conn.commit()
+
+    log_fn(
+        "RBAC_RAG",
+        "BASSO",
+        "DOC_INDEXED",
+        f"Indicizzato '{nome_file}' ({len(chunks)} chunk, class={class_norm}, roles={roles_norm}, depts={depts_norm})",
+        utente_o_mittente=user.username,
+        contesto=f"reparto={user.reparto}",
+    )
+
+    return RagIngestResult(
+        document_id=doc_id,
+        nome_file=nome_file,
+        titolo=titolo.strip() or nome_file,
+        classification=class_norm,
+        allowed_roles=roles_norm,
+        allowed_departments=depts_norm,
+        chunks_indexed=len(chunks),
+    )
+
+
+def formatta_contesto_rag_sicuro(chunks: list[RagChunkResult]) -> str:
+    """Formatta i chunk autorizzati dentro un blocco non fidato per il prompt LLM."""
+    if not chunks:
+        return "Nessun documento aziendale pertinente o autorizzato trovato."
+
+    parti: list[str] = ["<retrieved_kb_context>"]
+    for c in chunks:
+        parti.append(
+            f"[Fonte: {c.nome_file} | Titolo: {c.titolo} | Classifica: {c.classification} | Chunk #{c.chunk_index}]\n"
+            f"{c.content}"
+        )
+    parti.append("</retrieved_kb_context>")
+    return "\n---\n".join(parti)
+
+
+def recupera_contesto_rbac(
+    *,
+    query: str,
+    user: CurrentUser,
+    top_k: int = 4,
+    embed_fn: Optional[Callable[[str], Optional[list[float]]]] = None,
+    log_fn: Callable[..., None] = registra_evento_sicurezza,
+) -> list[RagChunkResult]:
+    """Applica il filtro RBAC prima del ranking e restituisce solo i chunk autorizzati."""
+    if not query or not query.strip():
+        return []
+
+    embedder = embed_fn or _default_embed_fn
+    query_emb = embedder(query)
+
+    with get_connection() as conn:
+        conn.row_factory = sqlite3.Row
+        init_rag_tables(conn)
+        docs = conn.execute(
+            """
+            SELECT id, nome_file, titolo, classification, allowed_roles_json, allowed_departments_json
+            FROM kb_documents
+            """
+        ).fetchall()
+
+        doc_consentiti: dict[int, sqlite3.Row] = {}
+        documenti_filtrati_via = 0
+        for d in docs:
+            roles = json.loads(d["allowed_roles_json"] or "[]")
+            depts = json.loads(d["allowed_departments_json"] or "[]")
+            if utente_ha_accesso_documento(user, roles, depts):
+                doc_consentiti[int(d["id"])] = d
+            else:
+                documenti_filtrati_via += 1
+
+        if not doc_consentiti:
+            if documenti_filtrati_via > 0:
+                log_fn(
+                    "RBAC_RAG",
+                    "MEDIO",
+                    "ACCESS_FILTERED",
+                    f"Filtrati {documenti_filtrati_via} documenti non autorizzati per query KB.",
+                    utente_o_mittente=user.username,
+                    contesto=f"ruolo={user.ruolo};reparto={user.reparto}",
+                )
+            return []
+
+        placeholders = ",".join("?" for _ in doc_consentiti)
+        chunk_rows = conn.execute(
+            f"""
+            SELECT id, document_id, chunk_index, content, embedding_json
+            FROM kb_chunks
+            WHERE document_id IN ({placeholders})
+            """,
+            tuple(doc_consentiti.keys()),
+        ).fetchall()
+
+    risultati: list[RagChunkResult] = []
+    for row in chunk_rows:
+        doc = doc_consentiti[int(row["document_id"])]
+        lex = _lexical_score(query, row["content"])
+        score = lex
+        if query_emb and row["embedding_json"]:
+            try:
+                emb_vec = json.loads(row["embedding_json"])
+                vec_sim = max(0.0, _cosine_similarity(query_emb, emb_vec))
+                score = round(0.7 * vec_sim + 0.3 * lex, 4)
+            except Exception:
+                score = lex
+
+        risultati.append(
+            RagChunkResult(
+                chunk_id=int(row["id"]),
+                document_id=int(doc["id"]),
+                nome_file=doc["nome_file"],
+                titolo=doc["titolo"],
+                classification=doc["classification"],
+                chunk_index=int(row["chunk_index"]),
+                score=score,
+                content=row["content"],
+            )
+        )
+
+    risultati.sort(key=lambda item: item.score, reverse=True)
+    return risultati[: max(1, top_k)]
+
+
+def recupera_contesto_rag(
+    *,
+    query: str,
+    user: CurrentUser,
+    top_k: int = 4,
+    embed_fn: Optional[Callable[[str], Optional[list[float]]]] = None,
+    log_fn: Callable[..., None] = registra_evento_sicurezza,
+) -> list[RagChunkResult]:
+    """Applica il filtro RBAC prima del ranking e restituisce solo i chunk autorizzati."""
+    if not query or not query.strip():
+        return []
+
+    embedder = embed_fn or _default_embed_fn
+    query_emb = embedder(query)
+
+    with get_connection() as conn:
+        conn.row_factory = sqlite3.Row
+        init_rag_tables(conn)
+        docs = conn.execute(
+            """
+            SELECT id, nome_file, titolo, classification, allowed_roles_json, allowed_departments_json
+            FROM kb_documents
+            """
+        ).fetchall()
+
+        doc_consentiti: dict[int, sqlite3.Row] = {}
+        documenti_filtrati_via = 0
+        for d in docs:
+            roles = json.loads(d["allowed_roles_json"] or "[]")
+            depts = json.loads(d["allowed_departments_json"] or "[]")
+            if utente_ha_accesso_documento(user, roles, depts):
+                doc_consentiti[int(d["id"])] = d
+            else:
+                documenti_filtrati_via += 1
+
+        if not doc_consentiti:
+            if documenti_filtrati_via > 0:
+                log_fn(
+                    "RBAC_RAG",
+                    "MEDIO",
+                    "ACCESS_FILTERED",
+                    f"Filtrati {documenti_filtrati_via} documenti non autorizzati per query KB.",
+                    utente_o_mittente=user.username,
+                    contesto=f"ruolo={user.ruolo};reparto={user.reparto}",
+                )
+            return []
+
+        placeholders = ",".join("?" for _ in doc_consentiti)
+        chunk_rows = conn.execute(
+            f"""
+            SELECT id, document_id, chunk_index, content, embedding_json
+            FROM kb_chunks
+            WHERE document_id IN ({placeholders})
+            """,
+            tuple(doc_consentiti.keys()),
+        ).fetchall()
+
+    risultati: list[RagChunkResult] = []
+    for row in chunk_rows:
+        doc = doc_consentiti[int(row["document_id"])]
+        lex = _lexical_score(query, row["content"])
+        score = lex
+        if query_emb and row["embedding_json"]:
+            try:
+                emb_vec = json.loads(row["embedding_json"])
+                vec_sim = max(0.0, _cosine_similarity(query_emb, emb_vec))
+                score = round(0.7 * vec_sim + 0.3 * lex, 4)
+            except Exception:
+                score = lex
+
+        risultati.append(
+            RagChunkResult(
+                chunk_id=int(row["id"]),
+                document_id=int(doc["id"]),
+                nome_file=doc["nome_file"],
+                titolo=doc["titolo"],
+                classification=doc["classification"],
+                chunk_index=int(row["chunk_index"]),
+                score=score,
+                content=row["content"],
+            )
+        )
+
+    risultati.sort(key=lambda item: item.score, reverse=True)
+    return risultati[: max(1, top_k)]
