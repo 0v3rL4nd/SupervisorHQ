@@ -1,8 +1,17 @@
-import sqlite3
+from __future__ import annotations
+
 from datetime import datetime
 from pathlib import Path
+import sqlite3
+
+from src.core.auth import CurrentUser
+from src.core.database import registra_evento_sicurezza
+from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
+from src.core.policy_pep import execute_with_policy
+from src.core.security_guard import ispeziona_output_dlp
 
 DB_PATH = Path(__file__).resolve().parents[2] / "supervisorhq.db"
+_TICKET_POLICY = PolicyEngine()
 
 
 def _connetti_db():
@@ -47,14 +56,14 @@ def apri_ticket(email_cliente: str, problema: str, priorita: str = "MEDIA") -> d
             INSERT INTO ticket (codice_ticket, email_cliente, problema, priorita, stato, data_creazione)
             VALUES (?, ?, ?, ?, 'APERTO', ?)
             """,
-            (codice, email_cliente, problema.strip(), priorita_norm, data_ora)
+            (codice, email_cliente, problema.strip(), priorita_norm, data_ora),
         )
         conn.commit()
         return {
             "codice_ticket": codice,
             "priorita": priorita_norm,
             "stato": "APERTO",
-            "data_creazione": data_ora
+            "data_creazione": data_ora,
         }
     finally:
         conn.close()
@@ -68,7 +77,7 @@ def cerca_ticket(codice_ticket: str) -> dict | None:
         row = conn.execute(
             "SELECT codice_ticket, email_cliente, problema, priorita, stato, data_creazione "
             "FROM ticket WHERE UPPER(codice_ticket) = UPPER(?)",
-            (codice_ticket.strip(),)
+            (codice_ticket.strip(),),
         ).fetchone()
         return dict(row) if row else None
     finally:
@@ -83,11 +92,12 @@ def lista_ticket_cliente(email_cliente: str) -> list[dict]:
         rows = conn.execute(
             "SELECT codice_ticket, problema, priorita, stato, data_creazione "
             "FROM ticket WHERE LOWER(email_cliente) = LOWER(?) ORDER BY id DESC",
-            (email_cliente.strip(),)
+            (email_cliente.strip(),),
         ).fetchall()
         return [dict(r) for r in rows]
     finally:
         conn.close()
+
 
 def lista_tutti_ticket() -> list[dict]:
     """Restituisce tutti i ticket presenti nel database, dal più recente al più vecchio."""
@@ -115,18 +125,19 @@ def aggiorna_stato_ticket(codice_ticket: str, nuovo_stato: str) -> bool:
     try:
         cur = conn.execute(
             "UPDATE ticket SET stato = ? WHERE UPPER(codice_ticket) = UPPER(?)",
-            (stato_norm, codice_ticket.strip())
+            (stato_norm, codice_ticket.strip()),
         )
         conn.commit()
         return cur.rowcount > 0
     finally:
         conn.close()
 
+
 def aggiorna_ticket(
     codice_ticket: str,
     problema: str | None = None,
     priorita: str | None = None,
-    stato: str | None = None
+    stato: str | None = None,
 ) -> bool:
     """Aggiorna uno o più campi di un ticket esistente."""
     campi = []
@@ -158,7 +169,7 @@ def aggiorna_ticket(
     try:
         cur = conn.execute(
             f"UPDATE ticket SET {', '.join(campi)} WHERE LOWER(codice_ticket) = LOWER(?)",
-            valori
+            valori,
         )
         conn.commit()
         return cur.rowcount > 0
@@ -172,9 +183,120 @@ def elimina_ticket(codice_ticket: str) -> bool:
     try:
         cur = conn.execute(
             "DELETE FROM ticket WHERE LOWER(codice_ticket) = LOWER(?)",
-            (codice_ticket.strip(),)
+            (codice_ticket.strip(),),
         )
         conn.commit()
         return cur.rowcount > 0
     finally:
         conn.close()
+
+
+def _esegui_ticket_protetto(
+    *,
+    user: CurrentUser,
+    agent_name: str,
+    tool_name: str,
+    action_type: str,
+    tool_fn,
+    params: dict,
+    approved: bool = False,
+):
+    dec = _TICKET_POLICY.evaluate(
+        PolicyRequest(
+            user=user,
+            agent_name=agent_name,
+            tool_name=tool_name,
+            action_type=action_type,
+            params=params,
+            delegation_chain=[agent_name],
+        )
+    )
+    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else approved
+    return execute_with_policy(
+        engine=_TICKET_POLICY,
+        user=user,
+        agent_name=agent_name,
+        tool_name=tool_name,
+        action_type=action_type,
+        tool_fn=tool_fn,
+        params=params,
+        approved=eff_approved,
+        log_fn=registra_evento_sicurezza,
+        dlp_fn=ispeziona_output_dlp,
+    )
+
+
+def apri_ticket_protetto(
+    email_cliente: str,
+    problema: str,
+    priorita: str = "MEDIA",
+    *,
+    user: CurrentUser,
+    agent_name: str = "Supporto",
+    approved: bool = False,
+) -> dict:
+    params = {"email_cliente": email_cliente, "problema": problema, "priorita": priorita}
+    return _esegui_ticket_protetto(
+        user=user,
+        agent_name=agent_name,
+        tool_name="ticket_update",
+        action_type="create",
+        tool_fn=lambda **kw: apri_ticket(
+            email_cliente=kw["email_cliente"],
+            problema=kw["problema"],
+            priorita=kw.get("priorita", "MEDIA"),
+        ),
+        params=params,
+        approved=approved,
+    )
+
+
+def aggiorna_ticket_protetto(
+    codice_ticket: str,
+    problema: str | None = None,
+    priorita: str | None = None,
+    stato: str | None = None,
+    *,
+    user: CurrentUser,
+    agent_name: str = "Supporto",
+    approved: bool = False,
+) -> bool:
+    params = {
+        "codice_ticket": codice_ticket,
+        "problema": problema,
+        "priorita": priorita,
+        "stato": stato,
+    }
+    return _esegui_ticket_protetto(
+        user=user,
+        agent_name=agent_name,
+        tool_name="ticket_update",
+        action_type="update",
+        tool_fn=lambda **kw: aggiorna_ticket(
+            codice_ticket=kw["codice_ticket"],
+            problema=kw.get("problema"),
+            priorita=kw.get("priorita"),
+            stato=kw.get("stato"),
+        ),
+        params=params,
+        approved=approved,
+    )
+
+
+def elimina_ticket_protetto(
+    codice_ticket: str,
+    *,
+    user: CurrentUser,
+    agent_name: str = "minutes_agent",
+    approved: bool = False,
+) -> bool:
+    params = {"codice_ticket": codice_ticket}
+    return _esegui_ticket_protetto(
+        user=user,
+        agent_name=agent_name,
+        tool_name="record_delete",
+        action_type="delete",
+        tool_fn=lambda **kw: elimina_ticket(codice_ticket=kw["codice_ticket"]),
+        params=params,
+        approved=approved,
+    )

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import sqlite3
 from typing import Any, Callable, Iterable, Optional
 
@@ -8,8 +7,8 @@ from pydantic import BaseModel
 
 from src.core.auth import CurrentUser
 from src.core.database import get_connection, registra_evento_sicurezza
-from src.core.policy_engine import AutonomyLevel, PolicyDecision, PolicyEngine
-from src.core.policy_pep import PolicyDeniedError, enforce_policy
+from src.core.policy_engine import AutonomyLevel, PolicyDecision, PolicyEngine, PolicyRequest
+from src.core.policy_pep import execute_with_policy, enforce_policy
 from src.core.rbac_rag import (
     RagChunkResult,
     RagIngestResult,
@@ -85,30 +84,44 @@ def tool_kb_search_rbac(
     """Tool di ricerca RBAC-RAG con enforcement PEP e redazione Output DLP."""
     pdp = engine or PolicyEngine()
     params = {"query": query, "top_k": top_k}
+    dec = pdp.evaluate(
+        PolicyRequest(
+            user=user,
+            agent_name=agent_name,
+            tool_name="kb_search_rbac",
+            action_type="read",
+            params=params,
+            delegation_chain=[agent_name],
+        )
+    )
+    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else False
 
-    decision = enforce_policy(
+    chunks = execute_with_policy(
         engine=pdp,
         user=user,
         agent_name=agent_name,
         tool_name="kb_search_rbac",
         action_type="read",
+        tool_fn=lambda **kw: recupera_contesto_rag(
+            query=kw["query"],
+            user=user,
+            top_k=kw["top_k"],
+            embed_fn=embed_fn,
+            log_fn=log_fn,
+        ),
         params=params,
+        approved=eff_approved,
+        apply_dlp=False,
         log_fn=log_fn,
+        dlp_fn=ispeziona_output_dlp,
     )
 
-    chunks = recupera_contesto_rag(
-        query=query,
-        user=user,
-        top_k=top_k,
-        embed_fn=embed_fn,
-        log_fn=log_fn,
-    )
     raw_context = formatta_contesto_rag_sicuro(chunks)
     dlp = ispeziona_output_dlp(raw_context, destinatario=user.username)
 
     return KbSearchOutput(
-        allowed=decision.allowed,
-        autonomy_level=decision.autonomy_level,
+        allowed=dec.allowed,
+        autonomy_level=dec.autonomy_level,
         query=query,
         chunks=chunks,
         formatted_context=dlp["testo_redatto"],
@@ -126,6 +139,7 @@ def tool_kb_index_document(
     classification: str = "INTERNO",
     allowed_roles: Optional[Iterable[str]] = None,
     allowed_departments: Optional[Iterable[str]] = None,
+    approved: bool = False,
     engine: Optional[PolicyEngine] = None,
     embed_fn: Optional[Callable[[str], Optional[list[float]]]] = None,
     security_check_fn: Optional[Callable[[str, str], dict[str, Any]]] = None,
@@ -143,35 +157,51 @@ def tool_kb_index_document(
         "allowed_departments": depts_list,
     }
 
-    decision = enforce_policy(
+    dec = pdp.evaluate(
+        PolicyRequest(
+            user=user,
+            agent_name=agent_name,
+            tool_name="kb_index_document",
+            action_type="create",
+            params=params,
+            delegation_chain=[agent_name],
+        )
+    )
+    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else approved
+
+    def _run_ingest(**_kw):
+        kwargs_ingest: dict[str, Any] = {
+            "nome_file": nome_file,
+            "titolo": titolo,
+            "testo": testo,
+            "user": user,
+            "classification": classification,
+            "allowed_roles": allowed_roles,
+            "allowed_departments": allowed_departments,
+            "embed_fn": embed_fn,
+            "log_fn": log_fn,
+        }
+        if security_check_fn is not None:
+            kwargs_ingest["security_check_fn"] = security_check_fn
+        return indicizza_documento_rbac(**kwargs_ingest)
+
+    ingested = execute_with_policy(
         engine=pdp,
         user=user,
         agent_name=agent_name,
         tool_name="kb_index_document",
         action_type="create",
+        tool_fn=_run_ingest,
         params=params,
+        approved=eff_approved,
+        apply_dlp=False,
         log_fn=log_fn,
+        dlp_fn=ispeziona_output_dlp,
     )
 
-    kwargs_ingest: dict[str, Any] = {
-        "nome_file": nome_file,
-        "titolo": titolo,
-        "testo": testo,
-        "user": user,
-        "classification": classification,
-        "allowed_roles": allowed_roles,
-        "allowed_departments": allowed_departments,
-        "embed_fn": embed_fn,
-        "log_fn": log_fn,
-    }
-    if security_check_fn is not None:
-        kwargs_ingest["security_check_fn"] = security_check_fn
-
-    ingested = indicizza_documento_rbac(**kwargs_ingest)
-
     return KbIndexOutput(
-        allowed=decision.allowed,
-        autonomy_level=decision.autonomy_level,
+        allowed=dec.allowed,
+        autonomy_level=dec.autonomy_level,
         result=ingested,
     )
 

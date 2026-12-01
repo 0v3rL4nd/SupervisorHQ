@@ -8,6 +8,14 @@ from pydantic import BaseModel
 from src.core.auth import CurrentUser
 
 
+def _normalizza_ruolo(ruolo: Optional[str]) -> str:
+    """Normalizza ruoli come 'ROLE_ADMIN', 'ADMIN' o 'Operatore' in minuscolo canonico."""
+    raw = (ruolo or "").strip()
+    if raw.upper().startswith("ROLE_"):
+        raw = raw[5:]
+    return raw.strip().lower()
+
+
 class AutonomyLevel(str, Enum):
     DENY = "DENY"
     AUTO_EXECUTE = "AUTO_EXECUTE"
@@ -64,13 +72,13 @@ POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
     "docs_read": ToolPolicyRule(
         tool_name="docs_read",
         allowed_roles={"admin", "manager", "operatore"},
-        allowed_agents={"Documenti", "Supporto", "Commerciale", "minutes_agent", "Supervisor"},
+        allowed_agents={"Documenti", "Supporto", "Commerciale", "Contabilita", "minutes_agent", "Supervisor"},
         base_autonomy=AutonomyLevel.AUTO_EXECUTE,
     ),
     "docs_write": ToolPolicyRule(
         tool_name="docs_write",
         allowed_roles={"admin", "manager", "operatore"},
-        allowed_agents={"Documenti", "minutes_agent"},
+        allowed_agents={"Documenti", "Commerciale", "Contabilita", "minutes_agent"},
         base_autonomy=AutonomyLevel.SINGLE_APPROVAL,
     ),
     "ticket_update": ToolPolicyRule(
@@ -94,10 +102,10 @@ POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
         base_autonomy=AutonomyLevel.DUAL_APPROVAL,
     ),
     "kb_search_rbac": ToolPolicyRule(
-            tool_name="kb_search_rbac",
-            allowed_roles={"admin", "manager", "operatore"},
-            allowed_agents={"Supervisor", "Documenti", "Supporto", "Commerciale", "Contabilita", "minutes_agent"},
-            base_autonomy=AutonomyLevel.AUTO_EXECUTE,
+        tool_name="kb_search_rbac",
+        allowed_roles={"admin", "manager", "operatore"},
+        allowed_agents={"Supervisor", "Documenti", "Supporto", "Commerciale", "Contabilita", "minutes_agent"},
+        base_autonomy=AutonomyLevel.AUTO_EXECUTE,
     ),
     "kb_index_document": ToolPolicyRule(
         tool_name="kb_index_document",
@@ -132,7 +140,10 @@ class PolicyEngine:
                 matched_rule="DEFAULT_DENY_UNKNOWN_TOOL",
             )
 
-        if req.user.ruolo not in rule.allowed_roles:
+        ruolo_norm = _normalizza_ruolo(req.user.ruolo)
+        reparto_norm = (req.user.reparto or "").strip()
+
+        if ruolo_norm not in rule.allowed_roles:
             return PolicyDecision(
                 allowed=False,
                 autonomy_level=AutonomyLevel.DENY,
@@ -150,8 +161,8 @@ class PolicyEngine:
                 matched_rule=f"{rule.tool_name}:AGENT_CHECK",
             )
 
-        if req.user.ruolo != "admin" and rule.allowed_departments is not None:
-            if req.user.reparto not in rule.allowed_departments:
+        if ruolo_norm != "admin" and rule.allowed_departments is not None:
+            if reparto_norm not in rule.allowed_departments:
                 return PolicyDecision(
                     allowed=False,
                     autonomy_level=AutonomyLevel.DENY,

@@ -1,10 +1,19 @@
+from __future__ import annotations
+
+from pathlib import Path
 import re
 import secrets
 import sqlite3
-from pathlib import Path
+
+from src.core.auth import CurrentUser
+from src.core.database import registra_evento_sicurezza
+from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
+from src.core.policy_pep import execute_with_policy
+from src.core.security_guard import ispeziona_output_dlp
 
 DB_PATH = Path(__file__).resolve().parents[2] / "supervisorhq.db"
 ALIQUOTA_IVA = 0.22
+_SALES_POLICY = PolicyEngine()
 
 
 def ottieni_catalogo_soluzioni() -> list[dict]:
@@ -28,7 +37,6 @@ def _estrai_prezzo_numerico(prezzo_str: str) -> float | None:
     if not match:
         return None
     valore = match.group(1)
-    # Gestisce formato italiano (es. 1.200,50 -> 1200.50)
     if "," in valore and "." in valore:
         valore = valore.replace(".", "").replace(",", ".")
     elif "," in valore:
@@ -62,13 +70,12 @@ def calcola_preventivo(nome_soluzione: str, quantita: int = 1) -> dict:
             "su_misura": True,
             "soluzione": sol["titolo"],
             "etichetta_prezzo": sol["prezzo"],
-            "messaggio": f"La soluzione '{sol['titolo']}' ({sol['prezzo']}) richiede una quotazione personalizzata con un consulente."
+            "messaggio": f"La soluzione '{sol['titolo']}' ({sol['prezzo']}) richiede una quotazione personalizzata con un consulente.",
         }
 
     quantita = max(1, int(quantita))
     subtotale = prezzo_unitario * quantita
 
-    # Politica sconti aziendale
     if quantita >= 10:
         sconto_perc = 0.15
     elif quantita >= 5:
@@ -91,7 +98,7 @@ def calcola_preventivo(nome_soluzione: str, quantita: int = 1) -> dict:
         "importo_sconto": importo_sconto,
         "imponibile": imponibile,
         "iva": iva,
-        "totale": totale
+        "totale": totale,
     }
 
 
@@ -103,3 +110,72 @@ def genera_codici_licenza(quantita: int) -> list[str]:
         blocco2 = secrets.token_hex(2).upper()
         codici.append(f"SHQ-2026-{blocco1}-{blocco2}")
     return codici
+
+
+def calcola_preventivo_protetto(
+    nome_soluzione: str,
+    quantita: int = 1,
+    *,
+    user: CurrentUser,
+    agent_name: str = "Commerciale",
+) -> dict:
+    params = {"nome_soluzione": nome_soluzione, "quantita": quantita}
+    dec = _SALES_POLICY.evaluate(
+        PolicyRequest(
+            user=user,
+            agent_name=agent_name,
+            tool_name="docs_read",
+            action_type="read",
+            params=params,
+            delegation_chain=[agent_name],
+        )
+    )
+    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else False
+    return execute_with_policy(
+        engine=_SALES_POLICY,
+        user=user,
+        agent_name=agent_name,
+        tool_name="docs_read",
+        action_type="read",
+        tool_fn=lambda **kw: calcola_preventivo(
+            nome_soluzione=kw["nome_soluzione"],
+            quantita=kw.get("quantita", 1),
+        ),
+        params=params,
+        approved=eff_approved,
+        log_fn=registra_evento_sicurezza,
+        dlp_fn=ispeziona_output_dlp,
+    )
+
+
+def genera_codici_licenza_protetta(
+    quantita: int,
+    *,
+    user: CurrentUser,
+    agent_name: str = "Commerciale",
+    approved: bool = False,
+) -> list[str]:
+    params = {"quantita": quantita}
+    dec = _SALES_POLICY.evaluate(
+        PolicyRequest(
+            user=user,
+            agent_name=agent_name,
+            tool_name="docs_write",
+            action_type="create",
+            params=params,
+            delegation_chain=[agent_name],
+        )
+    )
+    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else approved
+    return execute_with_policy(
+        engine=_SALES_POLICY,
+        user=user,
+        agent_name=agent_name,
+        tool_name="docs_write",
+        action_type="create",
+        tool_fn=lambda **kw: genera_codici_licenza(quantita=kw["quantita"]),
+        params=params,
+        approved=eff_approved,
+        log_fn=registra_evento_sicurezza,
+        dlp_fn=ispeziona_output_dlp,
+    )

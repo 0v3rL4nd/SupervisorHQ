@@ -9,6 +9,7 @@ from src.core.policy_engine import (
     PolicyEngine,
     PolicyRequest,
 )
+from src.core.security_guard import ispeziona_output_dlp
 
 
 class PolicyDeniedError(PermissionError):
@@ -18,6 +19,15 @@ class PolicyDeniedError(PermissionError):
         self.decision = decision
         self.request = request
         super().__init__(f"[{decision.matched_rule}] {decision.reason}")
+
+
+class ApprovalRequiredError(PermissionError):
+    """Eccezione sollevata quando l'operazione richiede conferma umana (SINGLE/DUAL APPROVAL)."""
+
+    def __init__(self, decision: PolicyDecision, request: PolicyRequest) -> None:
+        self.decision = decision
+        self.request = request
+        super().__init__(f"[{decision.autonomy_level.value}] {decision.reason}")
 
 
 def _emit_audit(
@@ -39,6 +49,20 @@ def _emit_audit(
         utente_o_mittente=attore,
         contesto=contesto,
     )
+
+
+def _applica_dlp_ricorsivo(
+    valore: Any,
+    destinatario: str,
+    dlp_fn: Callable[[str, str], Dict[str, Any]],
+) -> Any:
+    if isinstance(valore, str):
+        return dlp_fn(valore, destinatario)["testo_redatto"]
+    if isinstance(valore, list):
+        return [_applica_dlp_ricorsivo(item, destinatario, dlp_fn) for item in valore]
+    if isinstance(valore, dict):
+        return {k: _applica_dlp_ricorsivo(v, destinatario, dlp_fn) for k, v in valore.items()}
+    return valore
 
 
 def enforce_policy(
@@ -107,5 +131,80 @@ def enforce_policy(
             contesto=contesto_str,
             dettaglio=f"{decision.matched_rule}: {decision.reason}",
         )
+    elif decision.autonomy_level == AutonomyLevel.SINGLE_APPROVAL:
+        _emit_audit(
+            log_fn,
+            livello_rischio=decision.risk_score,
+            azione="SINGLE_APPROVAL_REQUIRED",
+            attore=user.username,
+            contesto=contesto_str,
+            dettaglio=f"{decision.matched_rule}: {decision.reason}",
+        )
 
     return decision
+
+
+def execute_with_policy(
+    *,
+    engine: PolicyEngine,
+    user: CurrentUser,
+    agent_name: str,
+    tool_name: str,
+    action_type: str,
+    tool_fn: Callable[..., Any],
+    params: Optional[Dict[str, Any]] = None,
+    delegation_chain: Optional[List[str]] = None,
+    approved: bool = False,
+    apply_dlp: bool = True,
+    log_fn: Optional[Callable[..., None]] = None,
+    dlp_fn: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+) -> Any:
+    """
+    Enforcement completo:
+    1. Valuta e applica la policy (fail-closed).
+    2. Blocca per HITL (SINGLE/DUAL) se `approved=False`.
+    3. Esegue `tool_fn` e applica Output DLP ricorsivo sul risultato se richiesto.
+    """
+    req = PolicyRequest(
+        user=user,
+        agent_name=agent_name,
+        tool_name=tool_name,
+        action_type=action_type,
+        params=params or {},
+        delegation_chain=delegation_chain or [agent_name],
+    )
+
+    decision = enforce_policy(
+        engine=engine,
+        user=user,
+        agent_name=agent_name,
+        tool_name=tool_name,
+        action_type=action_type,
+        params=params,
+        delegation_chain=delegation_chain,
+        log_fn=log_fn,
+    )
+
+    if decision.autonomy_level in {AutonomyLevel.SINGLE_APPROVAL, AutonomyLevel.DUAL_APPROVAL} and not approved:
+        raise ApprovalRequiredError(decision, req)
+
+    risultato = tool_fn(**(params or {}))
+
+    contesto_str = (
+        f"agent={agent_name};tool={tool_name};action={action_type};"
+        f"ruolo={user.ruolo};reparto={user.reparto}"
+    )
+    _emit_audit(
+        log_fn,
+        livello_rischio=decision.risk_score,
+        azione="TOOL_EXECUTED",
+        attore=user.username,
+        contesto=contesto_str,
+        dettaglio=f"{decision.matched_rule}: eseguito (approved={approved})",
+    )
+
+    if apply_dlp:
+        funzione_dlp = dlp_fn or ispeziona_output_dlp
+        return _applica_dlp_ricorsivo(risultato, destinatario=user.username, dlp_fn=funzione_dlp)
+
+    return risultato

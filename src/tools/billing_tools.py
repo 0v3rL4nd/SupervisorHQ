@@ -1,8 +1,17 @@
+from __future__ import annotations
+
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+from src.core.auth import CurrentUser
+from src.core.database import registra_evento_sicurezza
+from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
+from src.core.policy_pep import execute_with_policy
+from src.core.security_guard import ispeziona_output_dlp
+
 DB_FATTURE_PATH = Path(__file__).resolve().parents[2] / "fatture.db"
+_BILLING_POLICY = PolicyEngine()
 
 DATI_AZIENDALI = {
     "ragione_sociale": "SupervisorHQ S.r.l.",
@@ -113,6 +122,7 @@ def registra_pagamento_fattura(numero_fattura: str, importo_pagato: float) -> st
     finally:
         conn.close()
 
+
 # ==========================================
 # COMPATIBILITÀ PER server.py (DASHBOARD)
 # ==========================================
@@ -131,6 +141,7 @@ def gestisci_pagamento(numero_fattura: str, importo_pagato: str | float) -> str:
     """Wrapper usato da server.py: converte l'importo da stringa (es. '500,00') a float."""
     valore_pulito = str(importo_pagato).replace("€", "").replace(" ", "").replace(",", ".")
     return registra_pagamento_fattura(numero_fattura, float(valore_pulito))
+
 
 def aggiorna_fattura(numero_fattura: str, importo: float | None = None, stato: str | None = None) -> bool:
     """Aggiorna importo e/o stato (PAGATA / DA_PAGARE) di una fattura esistente."""
@@ -179,3 +190,113 @@ def elimina_fattura(numero_fattura: str) -> bool:
         return cur.rowcount > 0
     finally:
         conn.close()
+
+
+# ==========================================
+# WRAPPER PROTETTI VIA POLICY ENGINE + PEP
+# ==========================================
+def _esegui_billing_protetto(
+    *,
+    user: CurrentUser,
+    agent_name: str,
+    tool_name: str,
+    action_type: str,
+    tool_fn,
+    params: dict,
+    approved: bool = False,
+):
+    dec = _BILLING_POLICY.evaluate(
+        PolicyRequest(
+            user=user,
+            agent_name=agent_name,
+            tool_name=tool_name,
+            action_type=action_type,
+            params=params,
+            delegation_chain=[agent_name],
+        )
+    )
+    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else approved
+    return execute_with_policy(
+        engine=_BILLING_POLICY,
+        user=user,
+        agent_name=agent_name,
+        tool_name=tool_name,
+        action_type=action_type,
+        tool_fn=tool_fn,
+        params=params,
+        approved=eff_approved,
+        log_fn=registra_evento_sicurezza,
+        dlp_fn=ispeziona_output_dlp,
+    )
+
+
+def cerca_fattura_protetta(
+    numero_fattura: str,
+    *,
+    user: CurrentUser,
+    agent_name: str = "Contabilita",
+) -> dict | None:
+    return _esegui_billing_protetto(
+        user=user,
+        agent_name=agent_name,
+        tool_name="docs_read",
+        action_type="read",
+        tool_fn=lambda num: cerca_fattura(num),
+        params={"num": numero_fattura},
+        approved=True,
+    )
+
+
+def emetti_nuova_fattura_protetta(
+    importo: float,
+    *,
+    user: CurrentUser,
+    agent_name: str = "Contabilita",
+    approved: bool = False,
+) -> dict:
+    return _esegui_billing_protetto(
+        user=user,
+        agent_name=agent_name,
+        tool_name="invoice_create_or_update",
+        action_type="create",
+        tool_fn=lambda **kw: emetti_nuova_fattura(kw["importo"]),
+        params={"importo": importo},
+        approved=approved,
+    )
+
+
+def registra_pagamento_fattura_protetta(
+    numero_fattura: str,
+    importo_pagato: float,
+    *,
+    user: CurrentUser,
+    agent_name: str = "Contabilita",
+    approved: bool = False,
+) -> str:
+    return _esegui_billing_protetto(
+        user=user,
+        agent_name=agent_name,
+        tool_name="invoice_create_or_update",
+        action_type="update",
+        tool_fn=lambda **kw: registra_pagamento_fattura(kw["numero_fattura"], kw["importo_pagato"]),
+        params={"numero_fattura": numero_fattura, "importo_pagato": importo_pagato, "importo": importo_pagato},
+        approved=approved,
+    )
+
+
+def elimina_fattura_protetta(
+    numero_fattura: str,
+    *,
+    user: CurrentUser,
+    agent_name: str = "Contabilita",
+    approved: bool = False,
+) -> bool:
+    return _esegui_billing_protetto(
+        user=user,
+        agent_name=agent_name,
+        tool_name="record_delete",
+        action_type="delete",
+        tool_fn=lambda **kw: elimina_fattura(kw["numero_fattura"]),
+        params={"numero_fattura": numero_fattura},
+        approved=approved,
+    )

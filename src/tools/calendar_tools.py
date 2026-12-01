@@ -1,10 +1,19 @@
+from __future__ import annotations
+
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+
 from googleapiclient.discovery import build
 
+from src.core.auth import CurrentUser
+from src.core.database import registra_evento_sicurezza
 from src.core.google_auth import ottieni_credenziali_utente
+from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
+from src.core.policy_pep import execute_with_policy
+from src.core.security_guard import ispeziona_output_dlp
 
 TZ_ROMA = ZoneInfo("Europe/Rome")
+_CALENDAR_POLICY = PolicyEngine()
 
 
 def _ottieni_servizio_calendar(username: str = "admin"):
@@ -186,3 +195,126 @@ def cancella_appuntamento(email_cliente: str, username: str = "admin") -> str:
         calendarId="primary", eventId=evento["id"], sendUpdates="all"
     ).execute()
     return f"CANCELLATO: Appuntamento '{evento.get('summary')}' annullato con successo."
+
+
+# ==========================================
+# WRAPPER PROTETTI VIA POLICY ENGINE + PEP
+# ==========================================
+def _esegui_calendar_protetto(
+    *,
+    user: CurrentUser,
+    agent_name: str,
+    tool_name: str,
+    action_type: str,
+    tool_fn,
+    params: dict,
+    approved: bool = False,
+):
+    dec = _CALENDAR_POLICY.evaluate(
+        PolicyRequest(
+            user=user,
+            agent_name=agent_name,
+            tool_name=tool_name,
+            action_type=action_type,
+            params=params,
+            delegation_chain=[agent_name],
+        )
+    )
+    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else approved
+    return execute_with_policy(
+        engine=_CALENDAR_POLICY,
+        user=user,
+        agent_name=agent_name,
+        tool_name=tool_name,
+        action_type=action_type,
+        tool_fn=tool_fn,
+        params=params,
+        approved=eff_approved,
+        log_fn=registra_evento_sicurezza,
+        dlp_fn=ispeziona_output_dlp,
+    )
+
+def verifica_disponibilita_protetta(
+    data_ora_iso: str,
+    durata_minuti: int = 60,
+    partecipanti: list[str] | None = None,
+    *,
+    user: CurrentUser,
+    agent_name: str = "Agenda",
+) -> dict:
+    return _esegui_calendar_protetto(
+        user=user,
+        agent_name=agent_name,
+        tool_name="calendar_read_freebusy",
+        action_type="read",
+        tool_fn=lambda **kw: verifica_disponibilita(
+            data_ora_iso=kw["data_ora_iso"],
+            durata_minuti=kw.get("durata_minuti", 60),
+            partecipanti=kw.get("partecipanti"),
+            username=kw.get("username", user.username),
+        ),
+        params={
+            "data_ora_iso": data_ora_iso,
+            "durata_minuti": durata_minuti,
+            "partecipanti": partecipanti,
+            "username": user.username,
+        },
+        approved=True,
+    )
+
+
+def prenota_appuntamento_protetto(
+    titolo: str,
+    data_ora_iso: str,
+    durata_minuti: int = 60,
+    email_cliente: str = "",
+    partecipanti: list[str] | None = None,
+    *,
+    user: CurrentUser,
+    agent_name: str = "Agenda",
+    approved: bool = False,
+) -> str:
+    return _esegui_calendar_protetto(
+        user=user,
+        agent_name=agent_name,
+        tool_name="calendar_create_event",
+        action_type="create",
+        tool_fn=lambda **kw: prenota_appuntamento(
+            titolo=kw["titolo"],
+            data_ora_iso=kw["data_ora_iso"],
+            durata_minuti=kw.get("durata_minuti", 60),
+            email_cliente=kw.get("email_cliente", ""),
+            partecipanti=kw.get("partecipanti"),
+            username=kw.get("username", user.username),
+        ),
+        params={
+            "titolo": titolo,
+            "data_ora_iso": data_ora_iso,
+            "durata_minuti": durata_minuti,
+            "email_cliente": email_cliente,
+            "partecipanti": partecipanti,
+            "username": user.username,
+        },
+        approved=approved,
+    )
+
+
+def cancella_appuntamento_protetto(
+    email_cliente: str,
+    *,
+    user: CurrentUser,
+    agent_name: str = "Catalogo",
+    approved: bool = False,
+) -> str:
+    return _esegui_calendar_protetto(
+        user=user,
+        agent_name=agent_name,
+        tool_name="record_delete",
+        action_type="delete",
+        tool_fn=lambda **kw: cancella_appuntamento(
+            email_cliente=kw["email_cliente"],
+            username=kw.get("username", user.username),
+        ),
+        params={"email_cliente": email_cliente, "username": user.username},
+        approved=approved,
+    )
