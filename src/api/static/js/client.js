@@ -1,14 +1,19 @@
 import { apiFetch } from './api.js';
 
 const storicoSessione = [];
+let catalogRequestId = 0;
 
 export async function caricaCatalogoClienti() {
     const grid = document.getElementById('grid_soluzioni_client');
     if (!grid) return;
+
+    const reqId = ++catalogRequestId;
     grid.innerHTML = '<p class="text-muted">Caricamento catalogo...</p>';
 
     try {
         const res = await apiFetch('/api/v1/soluzioni');
+        if (reqId !== catalogRequestId) return; // Ignora risposte obsolete
+
         const lista = res.dati || [];
         grid.innerHTML = '';
 
@@ -23,10 +28,16 @@ export async function caricaCatalogoClienti() {
 
             const top = document.createElement('div');
             top.className = 'solution-top';
-            top.innerHTML = `
-                <span class="solution-icon">${s.icona || '🚀'}</span>
-                <span class="badge role-badge">${s.prezzo || 'Su misura'}</span>
-            `;
+
+            const iconSpan = document.createElement('span');
+            iconSpan.className = 'solution-icon';
+            iconSpan.textContent = s.icona || '🚀';
+
+            const priceBadge = document.createElement('span');
+            priceBadge.className = 'badge role-badge';
+            priceBadge.textContent = s.prezzo || 'Su misura';
+
+            top.append(iconSpan, priceBadge);
 
             const title = document.createElement('h3');
             title.textContent = s.titolo;
@@ -40,13 +51,16 @@ export async function caricaCatalogoClienti() {
             btn.className = 'btn btn-sm btn-primary';
             btn.textContent = 'Richiedi questa soluzione';
             btn.onclick = () => {
-                precompilaRichiestaCliente(s.prompt_precompilato || `Vorrei informazioni su: ${s.titolo}`);
+                precompilaRichiestaCliente(
+                    s.prompt_precompilato || `Vorrei informazioni su: ${s.titolo}`
+                );
             };
 
             card.append(top, title, desc, btn);
             grid.appendChild(card);
         });
     } catch (err) {
+        if (reqId !== catalogRequestId) return;
         grid.innerHTML = `<p class="text-err">Errore caricamento catalogo: ${err.message}</p>`;
     }
 }
@@ -89,10 +103,16 @@ export async function inviaPraticaCliente() {
         esitoEl.innerHTML = '';
         const header = document.createElement('div');
         header.className = 'result-header';
-        header.innerHTML = `
-            <span class="badge badge-ok">${res.status || 'COMPLETATA'}</span>
-            <span class="badge role-badge">Reparto: ${res.reparto_lavorazione || 'Autonomo'}</span>
-        `;
+
+        const statusBadge = document.createElement('span');
+        statusBadge.className = 'badge badge-ok';
+        statusBadge.textContent = res.status || 'COMPLETATA';
+
+        const deptBadge = document.createElement('span');
+        deptBadge.className = 'badge role-badge';
+        deptBadge.textContent = `Reparto: ${res.reparto_lavorazione || 'Autonomo'}`;
+
+        header.append(statusBadge, deptBadge);
 
         const body = document.createElement('div');
         body.className = 'result-body';
@@ -100,7 +120,6 @@ export async function inviaPraticaCliente() {
 
         esitoEl.append(header, body);
 
-        // Salva nello storico di sessione e aggiorna l'email di lookup ticket
         storicoSessione.unshift({
             ora: new Date().toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' }),
             reparto: res.reparto_lavorazione || 'Autonomo',
@@ -114,7 +133,14 @@ export async function inviaPraticaCliente() {
         }
         await cercaTicketCliente(mittente);
     } catch (err) {
-        esitoEl.innerHTML = `<span class="badge badge-err">ERRORE</span><div class="result-body text-err">${err.message}</div>`;
+        esitoEl.innerHTML = '';
+        const errBadge = document.createElement('span');
+        errBadge.className = 'badge badge-err';
+        errBadge.textContent = 'ERRORE';
+        const errBody = document.createElement('div');
+        errBody.className = 'result-body text-err';
+        errBody.textContent = err.message;
+        esitoEl.append(errBadge, errBody);
     } finally {
         btn.disabled = false;
         btn.textContent = 'Invia Richiesta';
@@ -131,12 +157,20 @@ function renderStoricoSessione() {
     storicoSessione.slice(0, 5).forEach((item) => {
         const row = document.createElement('div');
         row.className = 'history-item';
-        row.innerHTML = `
-            <span class="text-muted small-text">${item.ora}</span>
-            <span class="badge role-badge">${item.reparto}</span>
-            <span class="small-text"></span>
-        `;
-        row.lastElementChild.textContent = item.richiesta;
+
+        const timeSpan = document.createElement('span');
+        timeSpan.className = 'text-muted small-text';
+        timeSpan.textContent = item.ora;
+
+        const deptSpan = document.createElement('span');
+        deptSpan.className = 'badge role-badge';
+        deptSpan.textContent = item.reparto;
+
+        const reqSpan = document.createElement('span');
+        reqSpan.className = 'small-text';
+        reqSpan.textContent = item.richiesta;
+
+        row.append(timeSpan, deptSpan, reqSpan);
         list.appendChild(row);
     });
 }
@@ -144,6 +178,7 @@ function renderStoricoSessione() {
 export async function cercaTicketCliente(emailOverride = null) {
     const input = document.getElementById('client_lookup_email');
     const container = document.getElementById('client_tickets_list');
+    const kpiRow = document.getElementById('client_tickets_kpi');
     if (!container) return;
 
     const email = (emailOverride || input?.value || '').trim();
@@ -153,6 +188,8 @@ export async function cercaTicketCliente(emailOverride = null) {
     }
 
     container.innerHTML = '<p class="text-muted small-text">Ricerca ticket in corso...</p>';
+    kpiRow?.classList.add('hidden');
+
     try {
         const res = await apiFetch(`/api/v1/portale/ticket?email=${encodeURIComponent(email)}`);
         const lista = res.dati || [];
@@ -163,29 +200,58 @@ export async function cercaTicketCliente(emailOverride = null) {
             return;
         }
 
+        const nAperti = lista.filter((t) => (t.stato || '').toUpperCase() === 'APERTO').length;
+        const nLav = lista.filter((t) => (t.stato || '').toUpperCase() === 'IN_LAVORAZIONE').length;
+        const nChiusi = lista.filter((t) => (t.stato || '').toUpperCase() === 'CHIUSO').length;
+        if (kpiRow) {
+            kpiRow.innerHTML = `
+                <div class="client-kpi-pill"><strong class="text-err">${nAperti}</strong><span>Aperti</span></div>
+                <div class="client-kpi-pill"><strong class="text-warn">${nLav}</strong><span>In lavorazione</span></div>
+                <div class="client-kpi-pill"><strong class="text-ok">${nChiusi}</strong><span>Risolti</span></div>
+            `;
+            kpiRow.classList.remove('hidden');
+        }
+
         lista.forEach((t) => {
             const stato = (t.stato || 'APERTO').toUpperCase();
             const cls = stato === 'CHIUSO' ? 'badge-ok' : (stato === 'IN_LAVORAZIONE' ? 'badge-warn' : 'badge-err');
+
+            const s1 = stato === 'APERTO' ? 'active' : 'done';
+            const s2 = stato === 'IN_LAVORAZIONE' ? 'active' : (stato === 'CHIUSO' ? 'done' : '');
+            const s3 = stato === 'CHIUSO' ? 'done' : '';
 
             const item = document.createElement('div');
             item.className = 'client-ticket-item';
 
             const head = document.createElement('div');
             head.className = 'bento-top';
-            head.innerHTML = `
-                <strong>${t.codice_ticket || 'TICKET'}</strong>
-                <span class="badge ${cls}">${stato.replace('_', ' ')}</span>
-            `;
+
+            const codeEl = document.createElement('strong');
+            codeEl.textContent = t.codice_ticket || 'TICKET';
+
+            const stateEl = document.createElement('span');
+            stateEl.className = `badge ${cls}`;
+            stateEl.textContent = stato.replace('_', ' ');
+
+            head.append(codeEl, stateEl);
 
             const prob = document.createElement('p');
             prob.className = 'small-text';
             prob.textContent = t.problema || '-';
 
+            const stepper = document.createElement('div');
+            stepper.className = 'ticket-stepper';
+            stepper.innerHTML = `
+                <div class="step-item ${s1}">1. Ricevuto</div>
+                <div class="step-item ${s2}">2. In Lavorazione</div>
+                <div class="step-item ${s3}">3. Risolto</div>
+            `;
+
             const meta = document.createElement('span');
             meta.className = 'text-muted small-text';
             meta.textContent = `Priorità: ${t.priorita || 'MEDIA'} · ${t.data_creazione || ''}`;
 
-            item.append(head, prob, meta);
+            item.append(head, prob, stepper, meta);
             container.appendChild(item);
         });
     } catch (err) {

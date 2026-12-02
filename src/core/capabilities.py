@@ -5,11 +5,11 @@ from fastapi import Depends, HTTPException, status
 
 from src.core.auth import CurrentUser, RoleAssignment, normalizza_ruolo
 from src.core.database import ottieni_assegnazioni_dipendente, ottieni_dipendente
-from src.core.security import verifica_admin
+from src.core.security import estrai_payload_token
 
 
-def build_current_user(username: str) -> CurrentUser:
-    """Ricostruisce CurrentUser dal DB con tutte le assegnazioni (ruolo, reparto)."""
+def build_current_user(username: str, jti: str = "") -> CurrentUser:
+    """Ricostruisce CurrentUser dal DB con tutte le assegnazioni (ruolo, reparto) e jti JWT."""
     dip = ottieni_dipendente(username) or {}
     ruolo_primario = normalizza_ruolo(dip.get("ruolo"))
     reparto_primario = str(dip.get("reparto") or "Generale").strip() or "Generale"
@@ -22,15 +22,14 @@ def build_current_user(username: str) -> CurrentUser:
         username=username,
         ruolo=ruolo_primario,
         reparto=reparto_primario,
-        jti="",
+        jti=jti,
         assegnazioni=assegnazioni,
     )
 
 
-def get_current_employee(utente: str = Depends(verifica_admin)) -> CurrentUser:
-    """Dependency base: qualsiasi dipendente autenticato (operatore, manager o admin)."""
-    return build_current_user(utente)
-
+def get_current_employee(payload: dict = Depends(estrai_payload_token)) -> CurrentUser:
+    """Dependency base: qualsiasi dipendente autenticato con sessione non revocata."""
+    return build_current_user(username=str(payload["sub"]), jti=str(payload.get("jti") or ""))
 
 def require_admin():
     """Dependency FastAPI: accesso consentito esclusivamente al ruolo 'admin'."""
@@ -70,52 +69,52 @@ def require_department(*reparti_ammessi: str, ruoli_ammessi: set[str] | None = N
 DEPARTMENT_CATALOG: dict[str, dict] = {
     "Amministrazione": {
         "label": "Amministrazione & Contabilità",
-        "modules": ["fatture", "verbali", "chat_ai"],
+        "modules": ["fatture", "documenti", "verbali", "chat_ai"],
         "widgets": ["kpi_fatturato", "soglia_dual_approval", "ultime_ricevute"],
         "tools_operatore": ["leggi_fatture", "genera_pdf_ricevuta"],
-        "tools_manager": ["leggi_fatture", "genera_pdf_ricevuta", "emetti_fattura", "aggiorna_fattura", "registra_pagamento"],
+        "tools_manager": ["leggi_fatture", "genera_pdf_ricevuta", "emetti_fattura", "aggiorna_fattura", "registra_pagamento", "carica_documento"],
     },
     "Contabilità": {
         "label": "Amministrazione & Contabilità",
-        "modules": ["fatture", "verbali", "chat_ai"],
+        "modules": ["fatture", "documenti", "verbali", "chat_ai"],
         "widgets": ["kpi_fatturato", "soglia_dual_approval", "ultime_ricevute"],
         "tools_operatore": ["leggi_fatture", "genera_pdf_ricevuta"],
-        "tools_manager": ["leggi_fatture", "genera_pdf_ricevuta", "emetti_fattura", "aggiorna_fattura", "registra_pagamento"],
+        "tools_manager": ["leggi_fatture", "genera_pdf_ricevuta", "emetti_fattura", "aggiorna_fattura", "registra_pagamento", "carica_documento"],
     },
     "Commerciale": {
         "label": "Commerciale & Vendite",
-        "modules": ["catalogo", "inbox", "preventivi", "verbali", "chat_ai"],
+        "modules": ["catalogo", "documenti", "inbox", "preventivi", "verbali", "chat_ai"],
         "widgets": ["pipeline_commerciale", "preventivi_recenti", "top_soluzioni"],
         "tools_operatore": ["leggi_catalogo", "calcola_preventivo", "bozza_email"],
-        "tools_manager": ["leggi_catalogo", "calcola_preventivo", "bozza_email", "gestisci_catalogo", "approva_invio_email", "genera_licenze"],
+        "tools_manager": ["leggi_catalogo", "calcola_preventivo", "bozza_email", "gestisci_catalogo", "approva_invio_email", "genera_licenze", "carica_documento"],
     },
     "Assistenza Tecnica": {
         "label": "Assistenza Tecnica",
-        "modules": ["ticket", "kb", "inbox", "chat_ai"],
+        "modules": ["ticket", "documenti", "kb", "inbox", "chat_ai"],
         "widgets": ["ticket_per_priorita", "sla_risoluzione", "ticket_assegnati"],
         "tools_operatore": ["gestisci_ticket", "bozza_risoluzione_ai", "ricerca_kb"],
-        "tools_manager": ["gestisci_ticket", "bozza_risoluzione_ai", "ricerca_kb", "approva_risoluzione_ticket", "indicizza_kb"],
+        "tools_manager": ["gestisci_ticket", "bozza_risoluzione_ai", "ricerca_kb", "approva_risoluzione_ticket", "indicizza_kb", "carica_documento"],
     },
     "Segreteria": {
         "label": "Segreteria & Agenda",
-        "modules": ["inbox", "agenda", "verbali", "chat_ai"],
+        "modules": ["inbox", "documenti", "agenda", "verbali", "chat_ai"],
         "widgets": ["agenda_giornaliera", "email_da_smistare", "azioni_in_attesa"],
         "tools_operatore": ["leggi_inbox", "verifica_slot", "carica_verbale"],
-        "tools_manager": ["leggi_inbox", "verifica_slot", "carica_verbale", "approva_invio_email", "prenota_appuntamento"],
+        "tools_manager": ["leggi_inbox", "verifica_slot", "carica_verbale", "approva_invio_email", "prenota_appuntamento", "carica_documento"],
     },
     "Sicurezza": {
         "label": "Sicurezza & SOC",
-        "modules": ["security_siem", "security_alerts", "security_sessions", "policy_view", "kb"],
+        "modules": ["security_siem", "documenti", "security_alerts", "security_sessions", "policy_view", "kb"],
         "widgets": ["blocchi_firewall", "incidenti_dlp", "account_bloccati", "coda_dual_approval"],
         "tools_operatore": ["leggi_audit", "export_audit", "leggi_policy_matrix"],
-        "tools_manager": ["leggi_audit", "export_audit", "leggi_policy_matrix", "revoca_sessione", "sblocca_account"],
+        "tools_manager": ["leggi_audit", "export_audit", "leggi_policy_matrix", "revoca_sessione", "sblocca_account", "carica_documento"],
     },
 }
 
 ADMIN_EXTRA = {
-    "modules": ["admin_panel", "policy_editor", "users_roles_admin"],
+    "modules": ["admin_panel", "policy_editor", "users_roles_admin", "documenti"],
     "widgets": ["panoramica_aziendale", "stato_sicurezza_live"],
-    "tools": ["modifica_policy_matrix", "gestisci_utenti_ruoli", "approva_dual_approval", "elimina_record"],
+    "tools": ["modifica_policy_matrix", "gestisci_utenti_ruoli", "approva_dual_approval", "elimina_record", "carica_documento"],
 }
 
 
@@ -138,7 +137,6 @@ def calcola_capabilities(user: CurrentUser) -> dict:
                 continue
             reparti_attivi.append(dept_name)
             _extend_unique(modules, cfg["modules"])
-            _extend_unique(widgets, cfg["widgets"])
             _extend_unique(tools, cfg["tools_manager"])
         _extend_unique(modules, ADMIN_EXTRA["modules"])
         _extend_unique(widgets, ADMIN_EXTRA["widgets"])

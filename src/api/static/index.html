@@ -23,13 +23,19 @@
 
     <!-- ================= VISTA CLIENTI ================= -->
     <main id="view_client" class="container">
-        <!-- HERO + AZIONI RAPIDE -->
+        <!-- HERO + STATO SERVIZI + AZIONI RAPIDE -->
         <section class="client-hero card">
-            <div class="hero-copy">
+            <div class="hero-top-row">
                 <span class="badge role-badge">Portale Self-Service AI</span>
+                <div class="sla-pills">
+                    <span class="sla-pill"><span class="dot-online"></span> Supervisore AI Online</span>
+                    <span class="sla-pill">⚡ Risposta immediata</span>
+                </div>
+            </div>
+            <div class="hero-copy">
                 <h1 class="hero-title">Come possiamo aiutarti oggi?</h1>
                 <p class="text-muted">
-                    Richiedi un preventivo, prenota una demo, apri una segnalazione tecnica o controlla lo stato dei tuoi ticket in tempo reale.
+                    Richiedi un preventivo, prenota una demo, apri una segnalazione tecnica o controlla l'avanzamento dei tuoi ticket in tempo reale.
                 </p>
             </div>
             <div class="quick-actions-grid">
@@ -95,17 +101,39 @@
                     <h2>I Miei Ticket di Assistenza</h2>
                 </div>
                 <p class="text-muted small-text" style="margin-bottom: 12px;">
-                    Inserisci la tua email per verificare lo stato delle segnalazioni aperte.
+                    Inserisci la tua email per monitorare l'avanzamento delle segnalazioni.
                 </p>
                 <div class="form-row">
                     <input type="email" id="client_lookup_email" placeholder="Email usata per i ticket">
                     <button id="btn_cerca_ticket_cliente" class="btn btn-primary btn-shrink" type="button">Verifica</button>
                 </div>
+                <div id="client_tickets_kpi" class="client-kpi-row hidden"></div>
                 <div id="client_tickets_list" class="client-tickets-stack">
                     <p class="table-empty">Nessuna ricerca effettuata.</p>
                 </div>
             </section>
         </div>
+
+        <!-- FAQ RAPIDE A FISARMONICA -->
+        <section class="card">
+            <div class="card-header">
+                <h2>Domande Frequenti (FAQ)</h2>
+            </div>
+            <div class="faq-list">
+                <details class="faq-item">
+                    <summary>Come vengono gestite le richieste inviate dal portale?</summary>
+                    <p class="text-muted small-text">Il Supervisore AI analizza la richiesta in tempo reale, la indirizza al reparto competente (Commerciale, Assistenza Tecnica, Contabilità o Agenda) e apre automaticamente un ticket tracciabile se necessario.</p>
+                </details>
+                <details class="faq-item">
+                    <summary>Come posso controllare lo stato di un mio ticket?</summary>
+                    <p class="text-muted small-text">Inserisci la tua email nel riquadro "I Miei Ticket di Assistenza" qui sopra: vedrai la barra di avanzamento aggiornata in tempo reale (Ricevuto → In Lavorazione → Risolto).</p>
+                </details>
+                <details class="faq-item">
+                    <summary>Quanto tempo richiede l'attivazione di nuove licenze o l'invio di una ricevuta?</summary>
+                    <p class="text-muted small-text">I preventivi standard e le ricevute PDF vengono elaborati in pochi minuti; per importi superiori a 1.000 € è prevista una verifica di sicurezza da parte del nostro team amministrativo.</p>
+                </details>
+            </div>
+        </section>
     </main>
 
     <!-- ================= LOGIN DIPENDENTI ================= -->
@@ -143,18 +171,27 @@
                 <button class="side-link tab-btn" data-tab="tab_catalogo" data-module="catalogo" data-title="Catalogo Soluzioni" type="button">
                     <span>📦</span> Catalogo
                 </button>
+                <button class="side-link tab-btn" data-tab="tab_documenti" data-module="documenti" data-title="Archivio Documenti & Knowledge Base" type="button">
+                    <span>📂</span> Documenti
+                </button>
+                <button class="side-link tab-btn" data-tab="tab_verbali" data-module="verbali" data-title="Verbali di Riunione & Azioni HITL" type="button">
+                    <span>📝</span> Verbali & HITL
+                </button>
                 <button class="side-link tab-btn" data-tab="tab_chat" data-module="chat_ai" data-title="Assistente Interno AI" type="button">
                     <span>💬</span> Chat Interna
                 </button>
-                <a href="/verbali" class="side-link tab-btn" data-module="verbali">
-                    <span>📝</span> Workspace Verbali
-                </a>
             </div>
 
             <div class="sidebar-group" data-module="security_siem">
                 <span class="sidebar-label">Sicurezza & SOC</span>
                 <button class="side-link tab-btn" data-tab="tab_sicurezza" data-module="security_siem" data-title="Sicurezza & Mini-SIEM" type="button">
                     <span>🛡️</span> Mini-SIEM
+                </button>
+                <button class="side-link tab-btn" data-tab="tab_policy" data-module="policy_view" data-title="Matrice dei Permessi (Policy Matrix)" type="button">
+                    <span>⚖️</span> Policy Matrix
+                </button>
+                <button class="side-link tab-btn" data-tab="tab_sessioni_soc" data-module="security_sessions" data-title="Sessioni JWT & Account Lockout" type="button">
+                    <span>🔐</span> Sessioni & Lockout
                 </button>
             </div>
 
@@ -185,35 +222,63 @@
                 </div>
             </header>
 
-            <!-- BENTO GRID KPI REALI (SOLO DATI LIVE DEI REPARTI AUTORIZZATI) -->
+            <!-- BENTO GRID KPI & GRAFICI LIVE -->
             <div class="bento-grid">
+                <!-- WIDGET TICKET + DONUT SVG -->
                 <div class="bento-card" data-module="ticket">
                     <div class="bento-top">
-                        <span class="kpi-label">Ticket Aperti</span>
+                        <span class="kpi-label">Ticket Assistenza</span>
                         <span class="bento-icon">🛠️</span>
                     </div>
-                    <span id="kpi_ticket_aperti" class="kpi-value warn">0</span>
-                    <span id="kpi_ticket_sub" class="kpi-sub">0 in lavorazione</span>
-                </div>
-
-                <div class="bento-card" data-module="fatture">
-                    <div class="bento-top">
-                        <span class="kpi-label">Fatture da Pagare</span>
-                        <span class="bento-icon">📄</span>
+                    <div class="bento-chart-row">
+                        <div class="donut-wrap">
+                            <svg viewBox="0 0 36 36" class="donut-svg">
+                                <circle class="donut-bg" cx="18" cy="18" r="15.9155"></circle>
+                                <circle id="donut_tk_chiusi" class="donut-seg seg-ok" cx="18" cy="18" r="15.9155" stroke-dasharray="0 100"></circle>
+                                <circle id="donut_tk_lav" class="donut-seg seg-warn" cx="18" cy="18" r="15.9155" stroke-dasharray="0 100"></circle>
+                                <circle id="donut_tk_aperti" class="donut-seg seg-err" cx="18" cy="18" r="15.9155" stroke-dasharray="0 100"></circle>
+                            </svg>
+                            <span id="kpi_ticket_aperti" class="donut-center warn">0</span>
+                        </div>
+                        <div class="bento-legend">
+                            <span class="kpi-sub">Aperti</span>
+                            <span id="kpi_ticket_sub" class="small-text text-muted">0 in lavorazione</span>
+                            <span id="kpi_ticket_chiusi_sub" class="small-text text-ok">0 chiusi</span>
+                        </div>
                     </div>
-                    <span id="kpi_fatture_aperte" class="kpi-value err">0</span>
-                    <span id="kpi_fatture_residuo" class="kpi-sub">€ 0.00 residui</span>
                 </div>
 
+                <!-- WIDGET FLUSSO DI CASSA + BARRA PROGRESSO -->
                 <div class="bento-card" data-module="fatture">
                     <div class="bento-top">
-                        <span class="kpi-label">Totale Incassato</span>
+                        <span class="kpi-label">Flusso di Cassa</span>
                         <span class="bento-icon">💶</span>
                     </div>
-                    <span id="kpi_totale_incassato" class="kpi-value ok">€ 0.00</span>
-                    <span id="kpi_fatture_pagate" class="kpi-sub">0 fatture saldate</span>
+                    <div class="cash-row">
+                        <span id="kpi_totale_incassato" class="kpi-value ok">€ 0.00</span>
+                        <span id="kpi_fatture_pct" class="badge badge-ok">0%</span>
+                    </div>
+                    <div class="progress-track">
+                        <div id="bar_fatture_incasso" class="progress-fill" style="width: 0%;"></div>
+                    </div>
+                    <div class="bento-top small-text text-muted">
+                        <span id="kpi_fatture_pagate">0 saldate</span>
+                        <span id="kpi_fatture_residuo">€ 0.00 residui (<strong id="kpi_fatture_aperte">0</strong>)</span>
+                    </div>
                 </div>
 
+                <!-- WIDGET CODA APPROVAZIONI HITL -->
+                <div class="bento-card" data-module="verbali">
+                    <div class="bento-top">
+                        <span class="kpi-label">Coda Approvazioni HITL</span>
+                        <span class="bento-icon">⚡</span>
+                    </div>
+                    <span id="kpi_hitl_pending" class="kpi-value warn">0</span>
+                    <span class="kpi-sub">Azioni da verbali in attesa di conferma</span>
+                    <button id="btn_goto_verbali" class="btn btn-sm" type="button" style="margin-top: 6px; align-self: flex-start;">Apri Coda HITL →</button>
+                </div>
+
+                <!-- WIDGET SICUREZZA MINI-SIEM + BARRE SEVERITÀ -->
                 <div class="bento-card bento-accent" data-module="security_siem">
                     <div class="bento-top">
                         <span class="kpi-label">Postura Sicurezza (SIEM)</span>
@@ -223,6 +288,11 @@
                         <div><strong id="kpi_sec_totale">0</strong><span>Eventi</span></div>
                         <div><strong id="kpi_sec_alto" class="text-err">0</strong><span>Alto</span></div>
                         <div><strong id="kpi_sec_dlp" class="text-warn">0</strong><span>DLP</span></div>
+                    </div>
+                    <div class="siem-bars">
+                        <div id="bar_siem_alto" class="siem-seg seg-bg-err" style="width: 0%;" title="Rischio Alto"></div>
+                        <div id="bar_siem_dlp" class="siem-seg seg-bg-warn" style="width: 0%;" title="DLP"></div>
+                        <div id="bar_siem_ok" class="siem-seg seg-bg-ok" style="width: 100%;" title="Altri eventi"></div>
                     </div>
                 </div>
             </div>
@@ -334,6 +404,134 @@
                 </div>
             </div>
 
+            <!-- TAB ARCHIVIO DOCUMENTI AZIENDALI -->
+            <div id="tab_documenti" class="card admin-panel hidden" data-module="documenti">
+                <div class="card-header">
+                    <div>
+                        <h2>Archivio Documenti Aziendali (Knowledge Base)</h2>
+                        <span class="text-muted small-text">Manuali, listini e procedure indicizzati per gli agenti AI</span>
+                    </div>
+                    <div class="toolbar-inline">
+                        <input type="text" id="filtro_documenti" placeholder="Cerca documento..." class="input-compact">
+                        <button id="btn_refresh_documenti" class="btn btn-sm" type="button">Aggiorna</button>
+                    </div>
+                </div>
+
+                <!-- BOX UPLOAD (VISIBILE SOLO A MANAGER DI REPARTO E ADMIN) -->
+                <div class="upload-zone" data-tool="carica_documento" style="margin-bottom: 18px;">
+                    <h3 class="small-heading">Carica Nuovo Documento nella Knowledge Base</h3>
+                    <div class="form-row" style="margin-bottom: 6px;">
+                        <input type="file" id="doc_file_input" accept=".pdf,.docx,.txt,.md,.csv">
+                        <button id="btn_upload_documento" class="btn btn-primary btn-sm btn-shrink" type="button">Carica & Verifica File</button>
+                    </div>
+                    <p class="text-muted small-text">
+                        Validazione automatica tramite Magic Bytes e Semantic Firewall (anti-poisoning RAG) prima dell'archiviazione.
+                    </p>
+                </div>
+
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Documento</th>
+                                <th>Dimensione</th>
+                                <th>Stato Sicurezza</th>
+                                <th>Azioni</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tbody_documenti"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- TAB VERBALI UNIFICATO CON TENDINA SOTTO-PAGINE -->
+            <div id="tab_verbali" class="card admin-panel hidden" data-module="verbali">
+                <div class="card-header">
+                    <div class="toolbar-inline">
+                        <h2>Workspace Verbali & HITL</h2>
+                        <select id="verbali_subview_select" class="select-subview" aria-label="Sotto-pagina Verbali">
+                            <option value="sub_verbali_coda">⚡ Coda Azioni HITL</option>
+                            <option value="sub_verbali_nuovo">➕ Acquisisci Nuovo Verbale</option>
+                            <option value="sub_verbali_archivio">📚 Archivio Verbali & Riepiloghi</option>
+                        </select>
+                    </div>
+                    <button id="btn_refresh_verbali" class="btn btn-sm" type="button">Aggiorna</button>
+                </div>
+
+                <!-- SOTTO-PAGINA 1: CODA AZIONI HITL -->
+                <div id="sub_verbali_coda" class="verbali-subpage">
+                    <div class="subpage-toolbar">
+                        <span class="text-muted small-text">Approva, modifica manualmente, verifica lo slot calendario o rigenera con AI le azioni estratte dai verbali.</span>
+                        <div class="toolbar-inline">
+                            <select id="filtro_azioni_stato" class="select-compact">
+                                <option value="ATTIVE">Da confermare / Attenzione</option>
+                                <option value="TUTTE">Tutte le azioni</option>
+                                <option value="ESEGUITA">Solo eseguite</option>
+                                <option value="RIFIUTATA">Solo rifiutate</option>
+                            </select>
+                            <select id="filtro_azioni_tipo" class="select-compact">
+                                <option value="TUTTI">Tutti i tipi</option>
+                                <option value="RIUNIONE">Riunioni</option>
+                                <option value="EMAIL">Email</option>
+                                <option value="TICKET">Ticket</option>
+                                <option value="FATTURA">Fatture</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div id="lista_verbali" class="verbali-stack"></div>
+                </div>
+
+                <!-- SOTTO-PAGINA 2: ACQUISISCI NUOVO VERBALE -->
+                <div id="sub_verbali_nuovo" class="verbali-subpage hidden">
+                    <div class="upload-zone">
+                        <h3 class="small-heading">Carica un documento di riunione (.pdf, .docx, .txt, .md)</h3>
+                        <div class="form-row" style="margin-bottom: 0;">
+                            <input type="file" id="verbale_file" accept=".pdf,.docx,.txt,.md">
+                            <button id="btn_upload_verbale" class="btn btn-primary btn-sm btn-shrink" type="button">Carica & Analizza File</button>
+                        </div>
+                    </div>
+
+                    <div style="margin-top: 18px;">
+                        <h3 class="small-heading">Oppure incolla appunti / trascrizione riunione</h3>
+                        <div class="form-row">
+                            <textarea id="verbale_testo" rows="7" placeholder="Incolla qui il verbale della riunione. L'AI estrarrà automaticamente riunioni da fissare, email da inviare, ticket e fatture assegnandoli ai reparti competenti..."></textarea>
+                        </div>
+                        <button id="btn_analizza_verbale" class="btn btn-primary" type="button">Analizza Verbale con AI</button>
+                    </div>
+                </div>
+
+                <!-- SOTTO-PAGINA 3: ARCHIVIO VERBALI & RIEPILOGHI -->
+                <div id="sub_verbali_archivio" class="verbali-subpage hidden">
+                    <div class="subpage-toolbar">
+                        <span class="text-muted small-text">Consulta i verbali archiviati, i riepiloghi generati dall'AI e il testo originale.</span>
+                        <input type="text" id="filtro_verbali" placeholder="Cerca per titolo, fonte o autore..." class="input-compact">
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Data</th>
+                                    <th>Titolo</th>
+                                    <th>Fonte</th>
+                                    <th>Autore</th>
+                                    <th>Avanzamento</th>
+                                    <th>Gestione</th>
+                                </tr>
+                            </thead>
+                            <tbody id="tbody_archivio_verbali"></tbody>
+                        </table>
+                    </div>
+                    <div id="verbale_anteprima" class="card preview-box hidden" style="margin-top: 16px;">
+                        <div class="card-header">
+                            <strong id="anteprima_titolo"></strong>
+                            <button id="btn_chiudi_anteprima" class="btn btn-sm" type="button">Chiudi</button>
+                        </div>
+                        <div id="anteprima_riepilogo" class="summary-callout"></div>
+                        <pre id="anteprima_testo" class="preview-content"></pre>
+                    </div>
+                </div>
+            </div>
+
             <!-- TAB CHAT INTERNA -->
             <div id="tab_chat" class="card admin-panel hidden" data-module="chat_ai">
                 <div class="card-header">
@@ -389,45 +587,63 @@
                 <div id="admin-users-container" class="table-wrap"></div>
             </div>
 
-            <!-- TAB VERBALI (COMPATIBILITÀ) -->
-            <div id="tab_verbali" class="card admin-panel hidden" data-module="verbali">
+            <!-- TAB POLICY MATRIX (SOLA LETTURA SOC / EDITABILE ADMIN) -->
+            <div id="tab_policy" class="card admin-panel hidden" data-module="policy_view">
                 <div class="card-header">
-                    <h2>Analisi Verbali di Riunione</h2>
-                    <button id="btn_refresh_verbali" class="btn btn-sm" type="button">Aggiorna</button>
-                </div>
-                <div class="form-row form-row-align-center">
-                    <input type="file" id="verbale_file" accept=".pdf,.docx,.txt,.md">
-                    <button id="btn_upload_verbale" class="btn btn-primary btn-sm btn-shrink" type="button">Carica File</button>
-                </div>
-                <div class="form-row">
-                    <textarea id="verbale_testo" rows="4" placeholder="Oppure incolla qui il testo del verbale di riunione..."></textarea>
-                </div>
-                <button id="btn_analizza_verbale" class="btn btn-primary btn-sm section-action" type="button">Analizza Verbale</button>
-                <div class="archive-block">
-                    <div class="card-header">
-                        <h3>Archivio Verbali Caricati</h3>
-                        <input type="text" id="filtro_verbali" placeholder="Cerca per titolo o fonte..." class="input-filter">
+                    <div>
+                        <h2>Matrice dei Permessi & Autonomia Agenti (PDP)</h2>
+                        <span class="text-muted small-text">Ogni modifica ha effetto immediato sul Policy Enforcement Point senza riavvio</span>
                     </div>
-                    <div class="table-wrap">
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Data</th><th>Titolo</th><th>Fonte</th><th>Autore</th><th>Azioni</th><th>Gestione</th>
-                                </tr>
-                            </thead>
-                            <tbody id="tbody_archivio_verbali"></tbody>
-                        </table>
-                    </div>
-                    <div id="verbale_anteprima" class="card preview-box hidden">
-                        <div class="preview-header">
-                            <strong id="anteprima_titolo"></strong>
-                            <button id="btn_chiudi_anteprima" class="btn btn-sm" type="button">Chiudi</button>
-                        </div>
-                        <pre id="anteprima_testo" class="preview-content"></pre>
+                    <div class="toolbar-inline">
+                        <input type="text" id="filtro_policy" placeholder="Filtra tool, agente o reparto..." class="input-compact">
+                        <button id="btn_refresh_policy" class="btn btn-sm" type="button">Aggiorna</button>
+                        <button id="btn_reset_policy" class="btn btn-danger btn-sm" data-tool="modifica_policy_matrix" type="button">Ripristina Default</button>
                     </div>
                 </div>
-                <h3 class="subsection-title">Azioni Estratte (Human-in-the-Loop)</h3>
-                <div id="lista_verbali" class="verbali-stack"></div>
+                <div id="policy-matrix-container" class="table-wrap"></div>
+            </div>
+
+            <!-- TAB SOC: SESSIONI JWT ATTIVE & ACCOUNT LOCKOUT (BLOCCO 3) -->
+            <div id="tab_sessioni_soc" class="card admin-panel hidden" data-module="security_sessions">
+                <div class="card-header">
+                    <div>
+                        <h2>Controllo Sessioni JWT & Account Lockout (SOC)</h2>
+                        <span class="text-muted small-text">Revoca immediata dei token compromessi e sblocco account dopo tentativi brute-force (HTTP 423)</span>
+                    </div>
+                    <button id="btn_refresh_sessioni_soc" class="btn btn-sm" type="button">Aggiorna</button>
+                </div>
+
+                <h3 class="small-heading">Account Bloccati / Tentativi Falliti</h3>
+                <div class="table-wrap" style="margin-bottom: 22px;">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Username</th>
+                                <th>Tentativi</th>
+                                <th>Stato Lockout</th>
+                                <th>Ultimo IP</th>
+                                <th>Azioni</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tbody_soc_lockouts"></tbody>
+                    </table>
+                </div>
+
+                <h3 class="small-heading">Sessioni JWT Attive</h3>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Utente</th>
+                                <th>Indirizzo IP</th>
+                                <th>Inizio Sessione</th>
+                                <th>Scadenza</th>
+                                <th>Azioni</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tbody_soc_sessioni"></tbody>
+                    </table>
+                </div>
             </div>
         </div>
     </section>

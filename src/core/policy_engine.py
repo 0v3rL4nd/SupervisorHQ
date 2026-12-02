@@ -46,7 +46,7 @@ class PolicyDecision(BaseModel):
 
 @dataclass(frozen=True)
 class ToolPolicyRule:
-    """Regola statica di default per singolo tool nella POLICY_MATRIX."""
+    """Regola di autorizzazione per singolo tool nella Policy Matrix."""
     tool_name: str
     allowed_roles: Set[str]
     allowed_agents: Set[str]
@@ -55,7 +55,7 @@ class ToolPolicyRule:
     max_auto_amount: Optional[float] = None
 
 
-# Matrice di autorizzazione predefinita (base su cui opererà l'editor Admin nel Blocco 2)
+# Matrice di autorizzazione di fabbrica (seed iniziale e fallback)
 POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
     "calendar_read_freebusy": ToolPolicyRule(
         tool_name="calendar_read_freebusy",
@@ -132,7 +132,6 @@ POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
         allowed_agents={"Documenti", "Supervisor"},
         base_autonomy=AutonomyLevel.DUAL_APPROVAL,
     ),
-    # --- Regole dedicate al Reparto Sicurezza (SOC) ---
     "security_audit_read": ToolPolicyRule(
         tool_name="security_audit_read",
         allowed_roles={"admin", "manager", "operatore"},
@@ -164,15 +163,85 @@ POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
 }
 
 
-class PolicyEngine:
-    """Policy Decision Point (PDP) deterministico con supporto multi-ruolo per reparto."""
+def sincronizza_policy_matrix_db() -> list[dict[str, Any]]:
+    """
+    Assicura che tutte le regole di POLICY_MATRIX siano censite su SQLite.
+    Non sovrascrive eventuali modifiche già salvate dall'Admin.
+    """
+    from src.core.database import lista_policy_rules_db, salva_policy_rule_db
 
-    def __init__(self, rules: Optional[Dict[str, ToolPolicyRule]] = None) -> None:
-        self.rules = rules or POLICY_MATRIX
+    esistenti = {r["tool_name"]: r for r in lista_policy_rules_db()}
+    for tool_name, rule in POLICY_MATRIX.items():
+        if tool_name not in esistenti:
+            salva_policy_rule_db(
+                tool_name=rule.tool_name,
+                allowed_roles=sorted(rule.allowed_roles),
+                allowed_agents=sorted(rule.allowed_agents),
+                allowed_departments=sorted(rule.allowed_departments) if rule.allowed_departments is not None else None,
+                base_autonomy=rule.base_autonomy.value,
+                max_auto_amount=rule.max_auto_amount,
+                updated_by="default_seed",
+            )
+    return lista_policy_rules_db()
+
+
+def reset_policy_matrix_db(username: str = "admin") -> list[dict[str, Any]]:
+    """Ripristina tutte le regole della Policy Matrix ai valori di default."""
+    from src.core.database import lista_policy_rules_db, salva_policy_rule_db, svuota_policy_rules_db
+
+    svuota_policy_rules_db()
+    for tool_name, rule in POLICY_MATRIX.items():
+        salva_policy_rule_db(
+            tool_name=rule.tool_name,
+            allowed_roles=sorted(rule.allowed_roles),
+            allowed_agents=sorted(rule.allowed_agents),
+            allowed_departments=sorted(rule.allowed_departments) if rule.allowed_departments is not None else None,
+            base_autonomy=rule.base_autonomy.value,
+            max_auto_amount=rule.max_auto_amount,
+            updated_by=f"reset:{username}",
+        )
+    return lista_policy_rules_db()
+
+
+def carica_regole_effettive() -> Dict[str, ToolPolicyRule]:
+    """Carica la Policy Matrix attiva da SQLite con fallback sicuro a POLICY_MATRIX."""
+    try:
+        rows = sincronizza_policy_matrix_db()
+        if not rows:
+            return dict(POLICY_MATRIX)
+        mappa: Dict[str, ToolPolicyRule] = {}
+        for r in rows:
+            depts = set(r["allowed_departments"]) if r["allowed_departments"] is not None else None
+            mappa[r["tool_name"]] = ToolPolicyRule(
+                tool_name=r["tool_name"],
+                allowed_roles={_normalizza_ruolo(x) for x in (r.get("allowed_roles") or [])},
+                allowed_agents=set(r.get("allowed_agents") or []),
+                allowed_departments=depts,
+                base_autonomy=AutonomyLevel(r["base_autonomy"]),
+                max_auto_amount=r.get("max_auto_amount"),
+            )
+        return mappa
+    except Exception:
+        return dict(POLICY_MATRIX)
+
+
+class PolicyEngine:
+    """Policy Decision Point (PDP) deterministico con supporto multi-ruolo e regole dinamiche SQLite."""
+
+    def __init__(self, rules: Optional[Dict[str, ToolPolicyRule]] = None, dynamic_db: bool = True) -> None:
+        self._custom_rules = rules
+        self._dynamic_db = dynamic_db and (rules is None)
+
+    def _get_rules(self) -> Dict[str, ToolPolicyRule]:
+        if self._custom_rules is not None:
+            return self._custom_rules
+        if self._dynamic_db:
+            return carica_regole_effettive()
+        return POLICY_MATRIX
 
     def evaluate(self, req: PolicyRequest) -> PolicyDecision:
-        # 1. Fail-closed: qualsiasi tool non censito viene negato di default
-        rule = self.rules.get(req.tool_name)
+        rules = self._get_rules()
+        rule = rules.get(req.tool_name)
         if not rule:
             return PolicyDecision(
                 allowed=False,
@@ -182,7 +251,6 @@ class PolicyEngine:
                 matched_rule="DEFAULT_DENY_UNKNOWN_TOOL",
             )
 
-        # 2. Controllo ruoli (unione di tutte le assegnazioni dell'utente)
         assegnazioni = req.user.tutte_le_assegnazioni()
         ruoli_utente = {_normalizza_ruolo(a.ruolo) for a in assegnazioni}
 
@@ -195,7 +263,6 @@ class PolicyEngine:
                 matched_rule=f"{rule.tool_name}:ROLE_CHECK",
             )
 
-        # 3. Controllo agente invocante (impedisce che un agente usi tool fuori dominio)
         if req.agent_name not in rule.allowed_agents:
             return PolicyDecision(
                 allowed=False,
@@ -205,7 +272,6 @@ class PolicyEngine:
                 matched_rule=f"{rule.tool_name}:AGENT_CHECK",
             )
 
-        # 4. Controllo coppia (ruolo, reparto): evita escalation trasversale tra reparti
         if "admin" not in ruoli_utente and rule.allowed_departments is not None:
             coppia_valida = any(
                 _normalizza_ruolo(a.ruolo) in rule.allowed_roles
@@ -222,8 +288,16 @@ class PolicyEngine:
                     matched_rule=f"{rule.tool_name}:DEPT_CHECK",
                 )
 
-        # 5. Calcolo dinamico del livello di autonomia e del rischio
         autonomy = rule.base_autonomy
+        if autonomy == AutonomyLevel.DENY:
+            return PolicyDecision(
+                allowed=False,
+                autonomy_level=AutonomyLevel.DENY,
+                risk_score="ALTO",
+                reason=f"Tool '{req.tool_name}' disabilitato dalla policy corrente (DENY).",
+                matched_rule=f"{rule.tool_name}:POLICY_DENY",
+            )
+
         risk = "BASSO" if autonomy == AutonomyLevel.AUTO_EXECUTE else "MEDIO"
         reason = "Operazione conforme alle policy RBAC e agente."
 

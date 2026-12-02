@@ -57,3 +57,42 @@ export async function aggiornaAssegnazioniUtente(username, assegnazioni) {
         true
     );
 }
+
+export async function fetchPolicyMatrix() {
+    return apiFetch('/api/v1/amministrazione/policy', {}, true);
+}
+
+export async function aggiornaPolicyRule(toolName, payload) {
+    return apiFetch(
+        `/api/v1/amministrazione/policy/${encodeURIComponent(toolName)}`,
+        {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+        },
+        true
+    );
+}
+
+export async function resetPolicyMatrix() {
+    return apiFetch('/api/v1/amministrazione/policy/reset', { method: 'POST' }, true);
+}
+
+export async function fetchSicurezzaSessioni() {
+    return apiFetch('/api/v1/amministrazione/sicurezza/sessioni', {}, true);
+}
+
+export async function revocaSessioneJwt(jti) {
+    return apiFetch(
+        `/api/v1/amministrazione/sicurezza/sessioni/${encodeURIComponent(jti)}/revoca`,
+        { method: 'POST' },
+        true
+    );
+}
+
+export async function sbloccaAccountLockout(username) {
+    return apiFetch(
+        `/api/v1/amministrazione/sicurezza/lockout/${encodeURIComponent(username)}/sblocca`,
+        { method: 'POST' },
+        true
+    );
+}

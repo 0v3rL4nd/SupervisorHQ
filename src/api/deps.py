@@ -1,43 +1,33 @@
-from __future__ import annotations
+import os
+from fastapi import Request
 
-from fastapi import Depends, HTTPException, Request, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from src.core.database import inizializza_database
+from src.workflow.graph import compila_grafo_ufficio
 
-from src.core.auth import CurrentUser, decode_and_validate_token
-from src.core.database import get_connection
+# Percorsi risolti rispetto a src/api/
+API_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(API_DIR, "static")
+BASE_DIR = os.path.dirname(os.path.dirname(API_DIR))
+DOCS_DIR = os.path.join(BASE_DIR, "docs")
 
-security_scheme = HTTPBearer(auto_error=False)
+os.makedirs(DOCS_DIR, exist_ok=True)
+if not os.path.isdir(STATIC_DIR):
+    raise RuntimeError(f"Cartella static non trovata in: {STATIC_DIR}")
+
+# Inizializzazione DB e compilazione singleton del grafo LangGraph
+inizializza_database()
+
+print("⚙️ Compilazione Grafo LangGraph in corso...")
+ufficio = compila_grafo_ufficio()
+print("✅ Ufficio operativo e pronto a ricevere richieste.")
+
+# Cache in memoria delle email per utente (usata dalla Chat Interna)
+CACHE_EMAIL_PER_UTENTE: dict[str, list] = {}
 
 
-def get_client_ip(request: Request) -> str:
+def ottieni_ip_client(request: Request) -> str:
+    """Estrae l'IP del client (supporta eventuali reverse proxy tramite X-Forwarded-For)."""
     xff = request.headers.get("x-forwarded-for")
     if xff:
         return xff.split(",")[0].strip()
     return request.client.host if request.client else "unknown"
-
-
-def get_current_user_with_exp(
-    credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme),
-) -> tuple[CurrentUser, int]:
-    if not credentials or credentials.scheme.lower() != "bearer":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token Bearer mancante.",
-        )
-    with get_connection() as conn:
-        return decode_and_validate_token(credentials.credentials, conn)
-
-
-def get_current_user(
-    auth_data: tuple[CurrentUser, int] = Depends(get_current_user_with_exp),
-) -> CurrentUser:
-    return auth_data[0]
-
-
-def require_admin(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
-    if user.ruolo != "admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Permessi insufficienti: richiesto ruolo admin.",
-        )
-    return user

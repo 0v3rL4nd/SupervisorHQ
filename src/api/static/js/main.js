@@ -4,7 +4,13 @@ import {
     inviaPraticaCliente,
     inizializzaEventiClient,
 } from './client.js';
-import { applicaCapabilitiesUI } from './capabilities_ui.js';
+import {
+    applicaCapabilitiesUI,
+    caricaPolicyMatrix,
+    renderPolicyMatrix,
+    ripristinaPolicyDefault,
+    caricaSessioniSoc,
+} from './capabilities_ui.js';
 import {
     caricaTuttiDatiAdmin,
     sincronizzaInbox,
@@ -12,10 +18,15 @@ import {
     renderTicket,
     creaFattura,
     creaSoluzioneAdmin,
+    caricaDocumenti,
+    renderDocumenti,
+    caricaNuovoDocumento,
     inviaChatInterna,
     collegaGoogle,
     caricaVerbali,
     renderArchivioVerbali,
+    renderAzioniVerbali,
+    cambiaSottoVistaVerbali,
     inviaVerbaleTesto,
     caricaFileVerbale,
     caricaAuditSicurezza,
@@ -174,6 +185,24 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 
+    // Pulsante rapido dal widget Bento HITL -> apre Coda Azioni HITL
+    document.getElementById('btn_goto_verbali')?.addEventListener('click', () => {
+        attivaTab('tab_verbali');
+        cambiaSottoVistaVerbali('sub_verbali_coda');
+    });
+
+    // Tendina sotto-pagine Verbali & HITL
+    document.getElementById('verbali_subview_select')?.addEventListener('change', (e) => {
+        cambiaSottoVistaVerbali(e.target.value);
+    });
+    document.getElementById('filtro_azioni_stato')?.addEventListener('change', () => renderAzioniVerbali());
+    document.getElementById('filtro_azioni_tipo')?.addEventListener('change', () => renderAzioniVerbali());
+
+    // Archivio Documenti
+    document.getElementById('btn_refresh_documenti')?.addEventListener('click', caricaDocumenti);
+    document.getElementById('btn_upload_documento')?.addEventListener('click', caricaNuovoDocumento);
+    document.getElementById('filtro_documenti')?.addEventListener('input', renderDocumenti);
+
     document.getElementById('btn_sync_inbox')?.addEventListener('click', sincronizzaInbox);
     document.getElementById('btn_refresh_ticket')?.addEventListener('click', caricaTicket);
     document.getElementById('filtro_ticket')?.addEventListener('change', renderTicket);
@@ -194,4 +223,10 @@ document.addEventListener('DOMContentLoaded', () => {
     document.querySelectorAll('.chip-chat').forEach((chip) => {
         chip.addEventListener('click', () => inviaChatInterna(chip.dataset.q));
     });
+
+    // SOC: Sessioni JWT, Lockout & Policy Matrix
+    document.getElementById('btn_refresh_sessioni_soc')?.addEventListener('click', caricaSessioniSoc);
+    document.getElementById('filtro_policy')?.addEventListener('input', renderPolicyMatrix);
+    document.getElementById('btn_refresh_policy')?.addEventListener('click', caricaPolicyMatrix);
+    document.getElementById('btn_reset_policy')?.addEventListener('click', ripristinaPolicyDefault);
 });

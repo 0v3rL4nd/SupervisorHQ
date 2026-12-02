@@ -5,11 +5,13 @@ import { haTool } from './capabilities_ui.js';
 let memoriaTicket = [];
 let memoriaFatture = [];
 let memoriaVerbali = [];
+let memoriaDocumenti = [];
 
 function pulisciStatoAdminInMemoria() {
     memoriaTicket = [];
     memoriaFatture = [];
     memoriaVerbali = [];
+    memoriaDocumenti = [];
 }
 
 function isUnauthorizedError(err) {
@@ -29,27 +31,57 @@ function handleAdminError(err, fallbackFn = null) {
 }
 
 function aggiornaKPI() {
+    // 1. Ticket + Donut SVG
     const aperti = memoriaTicket.filter(t => (t.stato || '').toUpperCase() === 'APERTO').length;
     const inLav = memoriaTicket.filter(t => (t.stato || '').toUpperCase() === 'IN_LAVORAZIONE').length;
+    const chiusi = memoriaTicket.filter(t => (t.stato || '').toUpperCase() === 'CHIUSO').length;
+    const totTk = aperti + inLav + chiusi;
+
     const elTk = document.getElementById('kpi_ticket_aperti');
     const elTkSub = document.getElementById('kpi_ticket_sub');
+    const elTkChiusi = document.getElementById('kpi_ticket_chiusi_sub');
     if (elTk) elTk.textContent = aperti;
     if (elTkSub) elTkSub.textContent = `${inLav} in lavorazione`;
+    if (elTkChiusi) elTkChiusi.textContent = `${chiusi} chiusi`;
 
+    if (totTk > 0) {
+        const pChiusi = (chiusi / totTk) * 100;
+        const pLav = (inLav / totTk) * 100;
+        const pAperti = (aperti / totTk) * 100;
+        const cChiusi = document.getElementById('donut_tk_chiusi');
+        const cLav = document.getElementById('donut_tk_lav');
+        const cAperti = document.getElementById('donut_tk_aperti');
+        if (cChiusi) { cChiusi.setAttribute('stroke-dasharray', `${pChiusi} ${100 - pChiusi}`); cChiusi.setAttribute('stroke-dashoffset', '0'); }
+        if (cLav) { cLav.setAttribute('stroke-dasharray', `${pLav} ${100 - pLav}`); cLav.setAttribute('stroke-dashoffset', `${-pChiusi}`); }
+        if (cAperti) { cAperti.setAttribute('stroke-dasharray', `${pAperti} ${100 - pAperti}`); cAperti.setAttribute('stroke-dashoffset', `${-(pChiusi + pLav)}`); }
+    }
+
+    // 2. Fatture + Barra Progresso Flusso di Cassa
     const daPagare = memoriaFatture.filter(f => (f.stato || '').toUpperCase() !== 'PAGATA');
     const pagate = memoriaFatture.filter(f => (f.stato || '').toUpperCase() === 'PAGATA');
-
     const residuo = daPagare.reduce((acc, f) => acc + Number(f.importo || 0), 0);
     const incassato = pagate.reduce((acc, f) => acc + Number(f.importo || 0), 0);
+    const totImporto = residuo + incassato;
+    const pct = totImporto > 0 ? Math.round((incassato / totImporto) * 100) : 0;
 
-    const elFat = document.getElementById('kpi_fatture_aperte');
     const elRes = document.getElementById('kpi_fatture_residuo');
     const elInc = document.getElementById('kpi_totale_incassato');
     const elPag = document.getElementById('kpi_fatture_pagate');
-    if (elFat) elFat.textContent = daPagare.length;
-    if (elRes) elRes.textContent = `€ ${residuo.toFixed(2)} residui`;
+    const elPct = document.getElementById('kpi_fatture_pct');
+    const elBar = document.getElementById('bar_fatture_incasso');
     if (elInc) elInc.textContent = `€ ${incassato.toFixed(2)}`;
-    if (elPag) elPag.textContent = `${pagate.length} fatture saldate`;
+    if (elPag) elPag.textContent = `${pagate.length} saldate`;
+    if (elRes) elRes.innerHTML = `€ ${residuo.toFixed(2)} residui (<strong id="kpi_fatture_aperte">${daPagare.length}</strong>)`;
+    if (elPct) elPct.textContent = `${pct}%`;
+    if (elBar) elBar.style.width = `${pct}%`;
+
+    // 3. Coda Approvazioni HITL (azioni verbali in stato attivo)
+    const pendingHitl = memoriaVerbali.reduce(
+        (acc, v) => acc + (v.azioni || []).filter(a => ['DA_CONFERMARE', 'CONFLITTO', 'ATTENZIONE'].includes(a.stato)).length,
+        0
+    );
+    const elHitl = document.getElementById('kpi_hitl_pending');
+    if (elHitl) elHitl.textContent = pendingHitl;
 }
 
 /* --- ACCOUNT GOOGLE MULTI-UTENTE --- */
@@ -102,6 +134,7 @@ export async function caricaTuttiDatiAdmin() {
     if (isModuloAbilitato('ticket')) tasks.push(caricaTicket());
     if (isModuloAbilitato('fatture')) tasks.push(caricaFatture());
     if (isModuloAbilitato('catalogo')) tasks.push(caricaCatalogoAdmin());
+    if (isModuloAbilitato('documenti')) tasks.push(caricaDocumenti());
     if (isModuloAbilitato('verbali')) tasks.push(caricaVerbali());
     if (isModuloAbilitato('security_siem')) tasks.push(caricaAuditSicurezza());
 
@@ -761,6 +794,139 @@ export async function creaSoluzioneAdmin() {
     }
 }
 
+/* --- ARCHIVIO DOCUMENTI AZIENDALI (docs/) --- */
+export function renderDocumenti() {
+    const tbody = document.getElementById('tbody_documenti');
+    if (!tbody) return;
+    const q = (document.getElementById('filtro_documenti')?.value || '').trim().toLowerCase();
+    tbody.innerHTML = '';
+
+    const filtrati = memoriaDocumenti.filter(d => (d.nome || '').toLowerCase().includes(q));
+    if (!filtrati.length) {
+        tbody.innerHTML = '<tr><td colspan="4" class="table-empty">Nessun documento trovato nell\'archivio aziendale.</td></tr>';
+        return;
+    }
+
+    filtrati.forEach(d => {
+        const tr = document.createElement('tr');
+
+        const tdNome = document.createElement('td');
+        const strong = document.createElement('strong');
+        strong.textContent = d.nome;
+        tdNome.appendChild(strong);
+
+        const tdDim = document.createElement('td');
+        tdDim.textContent = `${d.dimensione_kb} KB`;
+
+        const tdSec = document.createElement('td');
+        const badge = document.createElement('span');
+        badge.className = 'badge badge-ok';
+        badge.textContent = '🛡️ Verificato · KB';
+        tdSec.appendChild(badge);
+
+        const tdAz = document.createElement('td');
+        tdAz.className = 'action-group';
+
+        const bDown = document.createElement('button');
+        bDown.className = 'btn btn-sm';
+        bDown.textContent = 'Scarica';
+        bDown.onclick = async () => {
+            try {
+                const token = getToken() || '';
+                const res = await fetch(`/api/v1/amministrazione/documenti/${encodeURIComponent(d.nome)}/download`, {
+                    headers: token ? { Authorization: `Bearer ${token}` } : {}
+                });
+                if (res.status === 401) {
+                    handleAdminError(new Error('UNAUTHORIZED'));
+                    return;
+                }
+                if (!res.ok) {
+                    const err = await res.json().catch(() => ({}));
+                    throw new Error(err.detail || `Errore HTTP ${res.status}`);
+                }
+                const blob = await res.blob();
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = d.nome;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                URL.revokeObjectURL(url);
+            } catch (err) {
+                alert(`Errore download documento: ${err.message}`);
+            }
+        };
+        tdAz.appendChild(bDown);
+
+        if (haTool('elimina_record')) {
+            const bDel = document.createElement('button');
+            bDel.className = 'btn btn-danger btn-sm';
+            bDel.textContent = 'Elimina';
+            bDel.onclick = async () => {
+                if (!confirm(`Eliminare definitivamente "${d.nome}" dall'archivio aziendale?`)) return;
+                try {
+                    await apiFetch(`/api/v1/amministrazione/documenti/${encodeURIComponent(d.nome)}`, { method: 'DELETE' }, true);
+                    await caricaDocumenti();
+                } catch (err) {
+                    if (handleAdminError(err)) return;
+                    alert(`Errore eliminazione documento: ${err.message}`);
+                }
+            };
+            tdAz.appendChild(bDel);
+        }
+
+        tr.append(tdNome, tdDim, tdSec, tdAz);
+        tbody.appendChild(tr);
+    });
+}
+
+export async function caricaDocumenti() {
+    const tbody = document.getElementById('tbody_documenti');
+    if (!tbody) return;
+    try {
+        const res = await apiFetch('/api/v1/amministrazione/documenti', {}, true);
+        memoriaDocumenti = res.dati || [];
+        renderDocumenti();
+    } catch (err) {
+        if (handleAdminError(err)) return;
+        tbody.innerHTML = `<tr><td colspan="4" class="text-err">Errore caricamento documenti: ${err.message}</td></tr>`;
+    }
+}
+
+export async function caricaNuovoDocumento() {
+    const input = document.getElementById('doc_file_input');
+    const btn = document.getElementById('btn_upload_documento');
+    if (!input || !input.files.length) return alert('Seleziona un file PDF, DOCX, TXT, MD o CSV.');
+
+    const formData = new FormData();
+    formData.append('file', input.files[0]);
+
+    btn.disabled = true;
+    btn.textContent = 'Verifica & Upload...';
+    try {
+        const token = getToken() || '';
+        const res = await fetch('/api/v1/amministrazione/documenti/upload', {
+            method: 'POST',
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            body: formData
+        });
+        if (res.status === 401) {
+            handleAdminError(new Error('UNAUTHORIZED'));
+            return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `Errore HTTP ${res.status}`);
+        input.value = '';
+        await caricaDocumenti();
+    } catch (err) {
+        alert(`Upload rifiutato: ${err.message}`);
+    } finally {
+        btn.disabled = false;
+        btn.textContent = 'Carica & Verifica File';
+    }
+}
+
 /* --- CHAT INTERNA AI --- */
 export async function inviaChatInterna(testoOverride = null) {
     const input = document.getElementById('chat_input');
@@ -790,7 +956,17 @@ export async function inviaChatInterna(testoOverride = null) {
     box.scrollTop = box.scrollHeight;
 }
 
-/* --- VERBALI DI RIUNIONE (HUMAN-IN-THE-LOOP v2) --- */
+/* --- VERBALI DI RIUNIONE (SOTTO-PAGINE & TOOL COMPLETI) --- */
+export function cambiaSottoVistaVerbali(subId) {
+    const sel = document.getElementById('verbali_subview_select');
+    if (sel && sel.value !== subId) {
+        sel.value = subId;
+    }
+    document.querySelectorAll('.verbali-subpage').forEach((el) => {
+        el.classList.toggle('hidden', el.id !== subId);
+    });
+}
+
 export function renderArchivioVerbali() {
     const tbody = document.getElementById('tbody_archivio_verbali');
     if (!tbody) return;
@@ -842,11 +1018,27 @@ export function renderArchivioVerbali() {
         bView.onclick = () => {
             const box = document.getElementById('verbale_anteprima');
             document.getElementById('anteprima_titolo').textContent = `${v.titolo} (${v.fonte})`;
+            const riepEl = document.getElementById('anteprima_riepilogo');
+            if (riepEl) {
+                riepEl.textContent = v.riepilogo ? `Riepilogo AI: ${v.riepilogo}` : '';
+                riepEl.classList.toggle('hidden', !v.riepilogo);
+            }
             document.getElementById('anteprima_testo').textContent = v.testo_originale || '(Testo non disponibile)';
             box.classList.remove('hidden');
             box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         };
-        tdGest.appendChild(bView);
+
+        const bGoAz = document.createElement('button');
+        bGoAz.className = 'btn btn-primary btn-sm';
+        bGoAz.textContent = `Azioni (${azioni.length})`;
+        bGoAz.onclick = () => {
+            const selStato = document.getElementById('filtro_azioni_stato');
+            if (selStato) selStato.value = 'TUTTE';
+            renderAzioniVerbali(v.id);
+            cambiaSottoVistaVerbali('sub_verbali_coda');
+        };
+
+        tdGest.append(bView, bGoAz);
 
         if (haTool('elimina_record')) {
             const bDel = document.createElement('button');
@@ -872,146 +1064,260 @@ export function renderArchivioVerbali() {
     });
 }
 
-export async function caricaVerbali() {
+export function renderAzioniVerbali(filtroVerbaleId = null) {
     const container = document.getElementById('lista_verbali');
     if (!container) return;
     container.innerHTML = '';
 
+    const filtroStato = document.getElementById('filtro_azioni_stato')?.value || 'ATTIVE';
+    const filtroTipo = document.getElementById('filtro_azioni_tipo')?.value || 'TUTTI';
+
+    const sorgente = filtroVerbaleId
+        ? memoriaVerbali.filter(v => v.id === filtroVerbaleId)
+        : memoriaVerbali;
+
+    let carteRenderizzate = 0;
+
+    sorgente.forEach(v => {
+        const azioniFiltrate = (v.azioni || []).filter(a => {
+            const st = (a.stato || '').toUpperCase();
+            const tp = (a.tipo || '').toUpperCase();
+            const matchStato =
+                filtroStato === 'TUTTE' ||
+                (filtroStato === 'ATTIVE' && ['DA_CONFERMARE', 'CONFLITTO', 'ATTENZIONE', 'ERRORE'].includes(st)) ||
+                st === filtroStato;
+            const matchTipo = filtroTipo === 'TUTTI' || tp === filtroTipo;
+            return matchStato && matchTipo;
+        });
+
+        if (!azioniFiltrate.length) return;
+        carteRenderizzate++;
+
+        const card = document.createElement('div');
+        card.className = 'verbale-card';
+
+        const header = document.createElement('div');
+        header.className = 'card-header';
+        const leftHead = document.createElement('div');
+        leftHead.className = 'toolbar-inline';
+        const titoloEl = document.createElement('strong');
+        titoloEl.textContent = v.titolo || '';
+        const fonteEl = document.createElement('span');
+        fonteEl.className = 'badge badge-warn';
+        fonteEl.textContent = v.fonte || 'TESTO';
+        leftHead.append(titoloEl, fonteEl);
+
+        if (filtroVerbaleId) {
+            const bReset = document.createElement('button');
+            bReset.className = 'btn btn-sm';
+            bReset.textContent = 'Mostra tutti i verbali';
+            bReset.onclick = () => renderAzioniVerbali(null);
+            header.append(leftHead, bReset);
+        } else {
+            header.append(leftHead);
+        }
+
+        const riep = document.createElement('p');
+        riep.className = 'text-muted small-text';
+        riep.style.marginBottom = '10px';
+        riep.textContent = v.riepilogo || '';
+
+        const ul = document.createElement('div');
+        ul.className = 'verbale-actions-list';
+
+        azioniFiltrate.forEach(a => {
+            const wrapper = document.createElement('div');
+            wrapper.className = 'verbale-action-item';
+
+            const row = document.createElement('div');
+            row.className = 'verbale-action-row';
+
+            const info = document.createElement('div');
+            info.style.flex = '1';
+
+            const badgesRow = document.createElement('div');
+            badgesRow.className = 'toolbar-inline';
+            badgesRow.style.marginBottom = '6px';
+
+            const badgeCls = a.stato === 'ESEGUITA' ? 'badge-ok' : (a.stato === 'DA_CONFERMARE' ? 'badge-warn' : 'badge-err');
+            const r = a.rischio || { livello: 'BASSO', motivi: [] };
+            const riskCls = r.livello === 'ALTO' ? 'badge-err' : (r.livello === 'MEDIO' ? 'badge-warn' : 'badge-ok');
+
+            const riskBadge = document.createElement('span');
+            riskBadge.className = `badge ${riskCls}`;
+            riskBadge.title = (r.motivi || []).join(' ');
+            riskBadge.textContent = `RISCHIO ${r.livello}`;
+
+            const stateBadge = document.createElement('span');
+            stateBadge.className = `badge ${badgeCls}`;
+            stateBadge.textContent = `${a.tipo} · ${a.stato}`;
+
+            badgesRow.append(riskBadge, stateBadge);
+
+            if (a.agente_competente) {
+                const agBadge = document.createElement('span');
+                agBadge.className = 'badge role-badge';
+                agBadge.textContent = `Agente: ${a.agente_competente}`;
+                badgesRow.appendChild(agBadge);
+            }
+
+            if (a.assegnatario_username) {
+                const assBadge = document.createElement('span');
+                assBadge.className = 'badge';
+                assBadge.textContent = `Assegnato: ${a.assegnatario_username}`;
+                badgesRow.appendChild(assBadge);
+            }
+
+            const descDiv = document.createElement('div');
+            descDiv.textContent = a.descrizione || '';
+
+            const statusLine = document.createElement('div');
+            statusLine.className = 'small-text text-muted';
+            statusLine.style.marginTop = '4px';
+            if (a.esito) statusLine.textContent = `Esito: ${a.esito}`;
+
+            info.append(badgesRow, descDiv, statusLine);
+
+            const actions = document.createElement('div');
+            actions.className = 'action-group';
+
+            const editBox = document.createElement('div');
+            editBox.className = 'inline-edit-box hidden';
+
+            const regenBox = document.createElement('div');
+            regenBox.className = 'inline-edit-box hidden';
+
+            const modificabile = ['DA_CONFERMARE', 'CONFLITTO', 'ATTENZIONE', 'ERRORE'].includes(a.stato);
+            if (modificabile) {
+                if (a.tipo === 'RIUNIONE') {
+                    const bCheck = document.createElement('button');
+                    bCheck.className = 'btn btn-sm';
+                    bCheck.textContent = 'Verifica Slot';
+                    bCheck.onclick = async () => {
+                        bCheck.disabled = true;
+                        bCheck.textContent = 'Controllo...';
+                        try {
+                            const chk = await apiFetch(`/api/v1/amministrazione/verbali/azioni/${a.id}/verifica-calendar`, {}, true);
+                            statusLine.textContent = chk.dati.messaggio;
+                            statusLine.className = `small-text ${chk.dati.libero ? 'text-ok' : 'text-err'}`;
+                        } catch (err) {
+                            if (handleAdminError(err)) return;
+                            statusLine.textContent = `Errore verifica: ${err.message}`;
+                            statusLine.className = 'small-text text-err';
+                        } finally {
+                            bCheck.disabled = false;
+                            bCheck.textContent = 'Verifica Slot';
+                        }
+                    };
+                    actions.appendChild(bCheck);
+                }
+
+                const bAiRegen = document.createElement('button');
+                bAiRegen.className = 'btn btn-sm';
+                bAiRegen.textContent = '✨ Rigenera AI';
+                bAiRegen.onclick = () => {
+                    editBox.classList.add('hidden');
+                    regenBox.classList.toggle('hidden');
+                    if (!regenBox.dataset.built) {
+                        costruisciFormRigeneraAI(regenBox, a);
+                        regenBox.dataset.built = '1';
+                    }
+                };
+
+                const bEdit = document.createElement('button');
+                bEdit.className = 'btn btn-sm';
+                bEdit.textContent = 'Modifica';
+                bEdit.onclick = () => {
+                    regenBox.classList.add('hidden');
+                    editBox.classList.toggle('hidden');
+                    if (!editBox.dataset.built) {
+                        costruisciFormModificaInline(editBox, a);
+                        editBox.dataset.built = '1';
+                    }
+                };
+
+                const bOk = document.createElement('button');
+                bOk.className = 'btn btn-success btn-sm';
+                bOk.textContent = a.tipo === 'EMAIL' ? 'Approva e Invia' : 'Approva';
+                bOk.onclick = () => gestisciAzioneVerbale(a, 'approva');
+
+                const bNo = document.createElement('button');
+                bNo.className = 'btn btn-danger btn-sm';
+                bNo.textContent = 'Rifiuta';
+                bNo.onclick = () => gestisciAzioneVerbale(a.id, 'rifiuta');
+
+                actions.append(bAiRegen, bEdit, bOk, bNo);
+            }
+
+            row.append(info, actions);
+            wrapper.append(row, regenBox, editBox);
+            ul.appendChild(wrapper);
+        });
+
+        card.append(header, riep, ul);
+        container.appendChild(card);
+    });
+
+    if (!carteRenderizzate) {
+        const empty = document.createElement('p');
+        empty.className = 'table-empty';
+        empty.textContent = 'Nessuna azione trovata per i filtri selezionati.';
+        container.appendChild(empty);
+    }
+}
+
+export async function caricaVerbali() {
+    const container = document.getElementById('lista_verbali');
+    if (!container) return;
+
     try {
         const res = await apiFetch('/api/v1/amministrazione/verbali', {}, true);
         memoriaVerbali = res.dati || [];
+        aggiornaKPI();
         renderArchivioVerbali();
-        const lista = res.dati || [];
-
-        if (!lista.length) {
-            const empty = document.createElement('p');
-            empty.className = 'table-empty';
-            empty.textContent = 'Nessun verbale analizzato.';
-            container.appendChild(empty);
-            return;
-        }
-
-        lista.forEach(v => {
-            const card = document.createElement('div');
-            card.className = 'card verbale-card';
-
-            const header = document.createElement('div');
-            header.className = 'verbale-card-header';
-            const titoloEl = document.createElement('strong');
-            titoloEl.textContent = v.titolo || '';
-            const fonteEl = document.createElement('span');
-            fonteEl.className = 'badge badge-warn';
-            fonteEl.textContent = v.fonte || 'TESTO';
-            header.append(titoloEl, fonteEl);
-
-            const riep = document.createElement('p');
-            riep.className = 'verbale-summary';
-            riep.textContent = v.riepilogo || '';
-
-            const ul = document.createElement('div');
-            ul.className = 'verbale-actions-list';
-
-            (v.azioni || []).forEach(a => {
-                const wrapper = document.createElement('div');
-                wrapper.className = 'verbale-action-item';
-
-                const row = document.createElement('div');
-                row.className = 'verbale-action-row';
-
-                const info = document.createElement('div');
-                const badgeCls = a.stato === 'ESEGUITA' ? 'badge-ok' : (a.stato === 'DA_CONFERMARE' ? 'badge-warn' : 'badge-err');
-
-                const r = a.rischio || { livello: 'BASSO', motivi: [] };
-                const riskCls = r.livello === 'ALTO' ? 'badge-err' : (r.livello === 'MEDIO' ? 'badge-warn' : 'badge-ok');
-
-                const riskBadge = document.createElement('span');
-                riskBadge.className = `badge ${riskCls} badge-spaced`;
-                riskBadge.title = (r.motivi || []).join(' ');
-                riskBadge.textContent = `RISCHIO ${r.livello}`;
-
-                const stateBadge = document.createElement('span');
-                stateBadge.className = `badge ${badgeCls} badge-spaced`;
-                stateBadge.textContent = `${a.tipo} · ${a.stato}`;
-
-                const descSpan = document.createElement('span');
-                descSpan.textContent = a.descrizione || '';
-
-                const statusLine = document.createElement('div');
-                statusLine.className = 'action-status-line';
-                if (a.esito) statusLine.textContent = `Esito: ${a.esito}`;
-
-                info.append(riskBadge, stateBadge, descSpan, statusLine);
-
-                const actions = document.createElement('div');
-                actions.className = 'action-group';
-
-                const editBox = document.createElement('div');
-                editBox.className = 'inline-edit-box hidden';
-
-                const modificabile = ['DA_CONFERMARE', 'CONFLITTO', 'ATTENZIONE', 'ERRORE'].includes(a.stato);
-                if (modificabile) {
-                    if (a.tipo === 'RIUNIONE') {
-                        const bCheck = document.createElement('button');
-                        bCheck.className = 'btn btn-sm';
-                        bCheck.textContent = 'Verifica Slot';
-                        bCheck.onclick = async () => {
-                            bCheck.disabled = true;
-                            bCheck.textContent = 'Controllo...';
-                            try {
-                                const chk = await apiFetch(`/api/v1/amministrazione/verbali/azioni/${a.id}/verifica-calendar`, {}, true);
-                                statusLine.textContent = chk.dati.messaggio;
-                                statusLine.className = `action-status-line ${chk.dati.libero ? 'text-ok' : 'text-err'}`;
-                            } catch (err) {
-                                if (handleAdminError(err)) return;
-                                statusLine.textContent = `Errore verifica: ${err.message}`;
-                                statusLine.className = 'action-status-line text-err';
-                            } finally {
-                                bCheck.disabled = false;
-                                bCheck.textContent = 'Verifica Slot';
-                            }
-                        };
-                        actions.appendChild(bCheck);
-                    }
-
-                    const bEdit = document.createElement('button');
-                    bEdit.className = 'btn btn-sm';
-                    bEdit.textContent = 'Modifica';
-                    bEdit.onclick = () => {
-                        editBox.classList.toggle('hidden');
-                        if (!editBox.dataset.built) {
-                            costruisciFormModificaInline(editBox, a);
-                            editBox.dataset.built = '1';
-                        }
-                    };
-
-                    const bOk = document.createElement('button');
-                    bOk.className = 'btn btn-success btn-sm';
-                    bOk.textContent = a.tipo === 'EMAIL' ? 'Approva e Invia' : 'Approva';
-                    bOk.onclick = () => gestisciAzioneVerbale(a, 'approva');
-
-                    const bNo = document.createElement('button');
-                    bNo.className = 'btn btn-danger btn-sm';
-                    bNo.textContent = 'Rifiuta';
-                    bNo.onclick = () => gestisciAzioneVerbale(a.id, 'rifiuta');
-
-                    actions.append(bEdit, bOk, bNo);
-                }
-
-                row.append(info, actions);
-                wrapper.append(row, editBox);
-                ul.appendChild(wrapper);
-            });
-
-            card.append(header, riep, ul);
-            container.appendChild(card);
-        });
+        renderAzioniVerbali();
     } catch (err) {
         if (handleAdminError(err)) return;
-        const errEl = document.createElement('p');
-        errEl.className = 'text-err';
-        errEl.textContent = `Errore caricamento verbali: ${err.message}`;
-        container.appendChild(errEl);
+        container.innerHTML = `<p class="text-err">Errore caricamento verbali: ${err.message}</p>`;
     }
+}
+
+function costruisciFormRigeneraAI(container, azione) {
+    container.innerHTML = '';
+    const lbl = document.createElement('label');
+    lbl.className = 'small-text text-muted';
+    lbl.textContent = 'Istruzioni per l\'AI (es. "Posticipa a domani alle 15:30", "Rendi il tono più formale"):';
+
+    const txt = document.createElement('textarea');
+    txt.rows = 2;
+    txt.placeholder = 'Scrivi come vuoi modificare o ricalcolare questa azione...';
+
+    const btn = document.createElement('button');
+    btn.className = 'btn btn-primary btn-sm btn-shrink';
+    btn.textContent = '✨ Rigenera Azione';
+    btn.onclick = async () => {
+        const note = txt.value.trim();
+        if (!note) return alert('Inserisci almeno un\'istruzione per l\'AI.');
+        btn.disabled = true;
+        btn.textContent = 'Rigenerazione...';
+        try {
+            await apiFetch(`/api/v1/amministrazione/verbali/azioni/${azione.id}/rigenera`, {
+                method: 'POST',
+                body: JSON.stringify({
+                    istruzioni_utente: note,
+                    payload: azione.payload || {},
+                }),
+            }, true);
+            await caricaVerbali();
+        } catch (err) {
+            if (handleAdminError(err)) return;
+            alert(`Errore rigenerazione AI: ${err.message}`);
+            btn.disabled = false;
+            btn.textContent = '✨ Rigenera Azione';
+        }
+    };
+
+    container.append(lbl, txt, btn);
 }
 
 function costruisciFormModificaInline(container, azione) {
@@ -1022,7 +1328,7 @@ function costruisciFormModificaInline(container, azione) {
         const wrap = document.createElement('div');
         wrap.className = 'field-group';
         const lbl = document.createElement('label');
-        lbl.className = 'field-label';
+        lbl.className = 'small-text text-muted';
         lbl.textContent = label;
         const el = type === 'textarea' ? document.createElement('textarea') : document.createElement('input');
         if (type !== 'textarea') el.type = type;
@@ -1068,6 +1374,32 @@ function costruisciFormModificaInline(container, azione) {
                 destinatario: inDest.value.trim(),
                 oggetto: inOgg.value.trim(),
                 corpo: inCorpo.value.trim(),
+            }
+        });
+    } else if (azione.tipo === 'TICKET') {
+        const inCliente = creaCampo('Email cliente', p.email_cliente || p.cliente || '', 'email');
+        const inProb = creaCampo('Descrizione problema', p.problema || azione.descrizione, 'textarea');
+        const inPrio = creaCampo('Priorità (BASSA, MEDIA, ALTA, CRITICA)', p.priorita || 'MEDIA');
+
+        raccogli = () => ({
+            descrizione: `Apri ticket per ${inCliente.value.trim()}: ${inProb.value.trim().slice(0, 70)}`,
+            payload: {
+                ...p,
+                email_cliente: inCliente.value.trim(),
+                problema: inProb.value.trim(),
+                priorita: inPrio.value.trim().toUpperCase() || 'MEDIA',
+            }
+        });
+    } else if (azione.tipo === 'FATTURA') {
+        const inImp = creaCampo('Importo (€)', p.importo ?? 0, 'number');
+        const inDesc = creaCampo('Causale / Descrizione', azione.descrizione);
+
+        raccogli = () => ({
+            descrizione: inDesc.value.trim(),
+            payload: {
+                ...p,
+                importo: parseFloat(inImp.value) || 0,
+                descrizione: inDesc.value.trim(),
             }
         });
     } else {
@@ -1120,6 +1452,7 @@ async function gestisciAzioneVerbale(azioneObj, azione) {
         }, true);
         await caricaVerbali();
         if (isModuloAbilitato('ticket')) await caricaTicket();
+        if (isModuloAbilitato('fatture')) await caricaFatture();
         if (isModuloAbilitato('security_siem')) await caricaAuditSicurezza();
     } catch (err) {
         if (handleAdminError(err)) return;
@@ -1142,12 +1475,13 @@ export async function inviaVerbaleTesto() {
         }, true);
         textarea.value = '';
         await caricaVerbali();
+        cambiaSottoVistaVerbali('sub_verbali_coda');
     } catch (err) {
         if (handleAdminError(err)) return;
         alert(`Errore analisi verbale: ${err.message}`);
     } finally {
         btn.disabled = false;
-        btn.textContent = 'Analizza Verbale';
+        btn.textContent = 'Analizza Verbale con AI';
     }
 }
 
@@ -1176,11 +1510,12 @@ export async function caricaFileVerbale() {
         if (!res.ok) throw new Error(data.detail || 'Errore upload');
         input.value = '';
         await caricaVerbali();
+        cambiaSottoVistaVerbali('sub_verbali_coda');
     } catch (err) {
         alert(`Errore caricamento file: ${err.message}`);
     } finally {
         btn.disabled = false;
-        btn.textContent = 'Carica File';
+        btn.textContent = 'Carica & Analizza File';
     }
 }
 
@@ -1195,6 +1530,21 @@ export async function caricaAuditSicurezza() {
         document.getElementById('kpi_sec_totale').textContent = kpi.totale_eventi ?? 0;
         document.getElementById('kpi_sec_alto').textContent = kpi.rischio_alto ?? 0;
         document.getElementById('kpi_sec_dlp').textContent = kpi.violazioni_dlp ?? 0;
+
+        const totSec = Number(kpi.totale_eventi ?? 0);
+        const altoSec = Number(kpi.rischio_alto ?? 0);
+        const dlpSec = Number(kpi.violazioni_dlp ?? 0);
+        if (totSec > 0) {
+            const pAlto = Math.min(100, Math.round((altoSec / totSec) * 100));
+            const pDlp = Math.min(100 - pAlto, Math.round((dlpSec / totSec) * 100));
+            const pOk = Math.max(0, 100 - pAlto - pDlp);
+            const bA = document.getElementById('bar_siem_alto');
+            const bD = document.getElementById('bar_siem_dlp');
+            const bO = document.getElementById('bar_siem_ok');
+            if (bA) bA.style.width = `${pAlto}%`;
+            if (bD) bD.style.width = `${pDlp}%`;
+            if (bO) bO.style.width = `${pOk}%`;
+        }
 
         const lista = res.dati || [];
         tbody.innerHTML = '';
