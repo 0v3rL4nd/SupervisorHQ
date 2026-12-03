@@ -31,6 +31,7 @@ import {
     caricaFileVerbale,
     caricaAuditSicurezza,
     esportaAuditSicurezza,
+    reindicizzaKnowledgeBase,
 } from './admin.js';
 
 /* --- TEMA DARK / LIGHT --- */
@@ -229,4 +230,6 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('filtro_policy')?.addEventListener('input', renderPolicyMatrix);
     document.getElementById('btn_refresh_policy')?.addEventListener('click', caricaPolicyMatrix);
     document.getElementById('btn_reset_policy')?.addEventListener('click', ripristinaPolicyDefault);
+
+    document.getElementById('btn_reindex_kb')?.addEventListener('click', reindicizzaKnowledgeBase);
 });

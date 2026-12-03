@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -11,12 +13,10 @@ from src.core.database import is_sessione_revocata, registra_sessione_jwt
 
 RUOLI_DIPENDENTI_VALIDI = {"admin", "manager", "operatore"}
 
-# Chiave segreta (in produzione va caricata da variabile d'ambiente / .env)
 SECRET_KEY = os.getenv("JWT_SECRET_KEY", "chiave_super_segreta_supervisorhq_2026")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
-# Estrae automaticamente il token dall'header "Authorization: Bearer <token>"
 security_scheme = HTTPBearer()
 
 
@@ -72,7 +72,5 @@ def estrai_payload_token(credentials: HTTPAuthorizationCredentials = Depends(sec
 
 
 def verifica_admin(payload: dict = Depends(estrai_payload_token)) -> str:
-    """
-    Restituisce lo username del dipendente autenticato dopo aver verificato JWT e stato revoca.
-    """
+    """Restituisce lo username del dipendente autenticato dopo aver verificato JWT e stato revoca."""
     return str(payload["sub"])

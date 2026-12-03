@@ -31,6 +31,7 @@ def get_current_employee(payload: dict = Depends(estrai_payload_token)) -> Curre
     """Dependency base: qualsiasi dipendente autenticato con sessione non revocata."""
     return build_current_user(username=str(payload["sub"]), jti=str(payload.get("jti") or ""))
 
+
 def require_admin():
     """Dependency FastAPI: accesso consentito esclusivamente al ruolo 'admin'."""
     def _checker(user: CurrentUser = Depends(get_current_employee)) -> CurrentUser:
@@ -66,6 +67,9 @@ def require_department(*reparti_ammessi: str, ruoli_ammessi: set[str] | None = N
     return _checker
 
 
+# Moduli trasversali visibili a tutti i dipendenti autenticati
+BASE_EMPLOYEE_MODULES: list[str] = ["documenti", "verbali", "chat_ai"]
+
 DEPARTMENT_CATALOG: dict[str, dict] = {
     "Amministrazione": {
         "label": "Amministrazione & Contabilità",
@@ -90,7 +94,7 @@ DEPARTMENT_CATALOG: dict[str, dict] = {
     },
     "Assistenza Tecnica": {
         "label": "Assistenza Tecnica",
-        "modules": ["ticket", "documenti", "kb", "inbox", "chat_ai"],
+        "modules": ["ticket", "documenti", "kb", "inbox", "verbali", "chat_ai"],
         "widgets": ["ticket_per_priorita", "sla_risoluzione", "ticket_assegnati"],
         "tools_operatore": ["gestisci_ticket", "bozza_risoluzione_ai", "ricerca_kb"],
         "tools_manager": ["gestisci_ticket", "bozza_risoluzione_ai", "ricerca_kb", "approva_risoluzione_ticket", "indicizza_kb", "carica_documento"],
@@ -104,7 +108,7 @@ DEPARTMENT_CATALOG: dict[str, dict] = {
     },
     "Sicurezza": {
         "label": "Sicurezza & SOC",
-        "modules": ["security_siem", "documenti", "security_alerts", "security_sessions", "policy_view", "kb"],
+        "modules": ["security_siem", "documenti", "security_alerts", "security_sessions", "policy_view", "kb", "verbali", "chat_ai"],
         "widgets": ["blocchi_firewall", "incidenti_dlp", "account_bloccati", "coda_dual_approval"],
         "tools_operatore": ["leggi_audit", "export_audit", "leggi_policy_matrix"],
         "tools_manager": ["leggi_audit", "export_audit", "leggi_policy_matrix", "revoca_sessione", "sblocca_account", "carica_documento"],
@@ -112,7 +116,7 @@ DEPARTMENT_CATALOG: dict[str, dict] = {
 }
 
 ADMIN_EXTRA = {
-    "modules": ["admin_panel", "policy_editor", "users_roles_admin", "documenti"],
+    "modules": ["admin_panel", "policy_editor", "users_roles_admin", "documenti", "verbali"],
     "widgets": ["panoramica_aziendale", "stato_sicurezza_live"],
     "tools": ["modifica_policy_matrix", "gestisci_utenti_ruoli", "approva_dual_approval", "elimina_record", "carica_documento"],
 }
@@ -121,7 +125,7 @@ ADMIN_EXTRA = {
 def calcola_capabilities(user: CurrentUser) -> dict:
     """Calcola l'unione deduplicata di moduli, widget e tool per tutte le assegnazioni dell'utente."""
     assegnazioni = user.tutte_le_assegnazioni()
-    modules: list[str] = []
+    modules: list[str] = list(BASE_EMPLOYEE_MODULES)
     widgets: list[str] = []
     tools: list[str] = []
     reparti_attivi: list[str] = []

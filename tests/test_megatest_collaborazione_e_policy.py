@@ -10,12 +10,9 @@ import pytest
 
 from src.agents import (
     admin_agent,
-    minutes_agent,
-    sales_agent,
-    secretary_agent,
     supervisor as sup_mod,
     support_agent,
-    ticket_resolution_agent,
+    ticket_resolution_agent, minutes_agent,
 )
 from src.core import database as db_mod
 from src.core import security_guard as sec_mod

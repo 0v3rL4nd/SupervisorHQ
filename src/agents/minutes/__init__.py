@@ -1,0 +1,1 @@
+"""Package modulare per analisi, rigenerazione ed esecuzione HITL dei verbali di riunione."""

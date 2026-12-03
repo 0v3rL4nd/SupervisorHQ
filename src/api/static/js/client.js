@@ -128,9 +128,11 @@ export async function inviaPraticaCliente() {
         renderStoricoSessione();
 
         const lookupInput = document.getElementById('client_lookup_email');
-        if (lookupInput && !lookupInput.value) {
-            lookupInput.value = mittente;
+        if (lookupInput && email) {
+            lookupInput.value = email;
+            document.getElementById('btn_cerca_ticket_cliente')?.click();
         }
+
         await cercaTicketCliente(mittente);
     } catch (err) {
         esitoEl.innerHTML = '';

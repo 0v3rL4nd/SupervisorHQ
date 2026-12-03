@@ -1,5 +1,5 @@
-import { apiFetch, getToken } from './api.js';
-import { gestisciSessioneScaduta } from './main.js';
+import { apiFetch, getToken } from '../src/api/static/js/api.js';
+import { gestisciSessioneScaduta } from '../src/api/static/js/main.js';
 
 let memoriaVerbali = [];
 let selectedId = null;

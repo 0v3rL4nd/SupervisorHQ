@@ -1,7 +1,7 @@
 import os
 import traceback
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import EmailStr
 
 from src.api.deps import STATIC_DIR, ottieni_ip_client, ufficio
@@ -24,11 +24,10 @@ def serve_dashboard():
         return f.read()
 
 
-@router.get("/verbali", response_class=HTMLResponse)
+@router.get("/verbali")
 def serve_verbali_workspace():
-    verbali_path = os.path.join(STATIC_DIR, "verbali.html")
-    with open(verbali_path, "r", encoding="utf-8") as f:
-        return f.read()
+    """Reindirizza i vecchi link /verbali alla Single Page App unificata."""
+    return RedirectResponse(url="/", status_code=302)
 
 
 @router.get("/api/v1/soluzioni")
@@ -78,14 +77,16 @@ def smista_nuova_pratica(richiesta: RichiestaPratica, request: Request):
             headers={"Retry-After": str(retry)},
         )
 
-    if len(richiesta.testo_email) > MAX_CHARS_PRATICA:
+    testo_pulito = richiesta.testo_email.strip()
+
+    if len(testo_pulito) > MAX_CHARS_PRATICA:
         raise HTTPException(
             status_code=413,
             detail=f"Testo troppo lungo (massimo {MAX_CHARS_PRATICA} caratteri).",
         )
 
     check = analizza_sicurezza_testo(
-        richiesta.testo_email,
+        testo_pulito,
         contesto=f"richiesta pubblica portale clienti ({richiesta.mittente})",
     )
     if not check["sicuro"]:
@@ -95,16 +96,10 @@ def smista_nuova_pratica(richiesta: RichiestaPratica, request: Request):
             detail=f"Richiesta bloccata per motivi di sicurezza ({check['livello_rischio']}): {check['motivo']}",
         )
 
-    testo_isolato = (
-        "<untrusted_customer_message>\n"
-        f"{richiesta.testo_email}\n"
-        "</untrusted_customer_message>"
-    )
-
     pratica_iniziale = {
-        "email_in_ingresso": testo_isolato,
+        "email_in_ingresso": testo_pulito,
         "mittente": richiesta.mittente,
-        "storico_conversazione": [f"CLIENTE: {richiesta.testo_email}"],
+        "storico_conversazione": [f"CLIENTE: {testo_pulito}"],
         "invia_email_finale": True,
     }
     config = {"configurable": {"thread_id": richiesta.mittente}}

@@ -1,0 +1,1 @@
+"""Package modulare di persistenza SQLite per SupervisorHQ."""
