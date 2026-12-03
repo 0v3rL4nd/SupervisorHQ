@@ -390,6 +390,78 @@ def aggiorna_google_dipendente(username: str, token_path: str, email_google: Opt
         conn.commit()
         return cursor.rowcount > 0
 
+def crea_dipendente(
+    username: str,
+    password: str,
+    nome_completo: str,
+    ruolo: str = "operatore",
+    reparto: str = "Generale",
+) -> dict[str, Any]:
+    """Crea un nuovo dipendente con password PBKDF2 e assegnazione iniziale (ruolo, reparto)."""
+    uname = (username or "").strip()
+    if not uname:
+        raise ValueError("Lo username è obbligatorio.")
+    if len((password or "").strip()) < 8:
+        raise ValueError("La password deve contenere almeno 8 caratteri.")
+
+    ruolo_norm = _normalizza_ruolo_db(ruolo)
+    reparto_clean = (reparto or "Generale").strip() or "Generale"
+    nome_clean = (nome_completo or uname).strip() or uname
+    pwd_hash = hash_password(password.strip())
+
+    with get_connection() as conn:
+        esistente = conn.execute(
+            "SELECT 1 FROM dipendenti WHERE LOWER(username) = ?",
+            (uname.lower(),),
+        ).fetchone()
+        if esistente:
+            raise ValueError(f"Lo username '{uname}' è già registrato.")
+
+        conn.execute(
+            """
+            INSERT INTO dipendenti (username, password_hash, nome_completo, ruolo, reparto)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (uname, pwd_hash, nome_clean, ruolo_norm, reparto_clean),
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO dipendenti_ruoli (username, ruolo, reparto)
+            VALUES (?, ?, ?)
+            """,
+            (uname, ruolo_norm, reparto_clean),
+        )
+        conn.commit()
+
+    return {
+        "username": uname,
+        "nome_completo": nome_clean,
+        "ruolo": ruolo_norm,
+        "reparto": reparto_clean,
+        "assegnazioni": [{"ruolo": ruolo_norm, "reparto": reparto_clean}],
+    }
+
+
+def elimina_dipendente(username: str) -> bool:
+    """Elimina un dipendente, le sue assegnazioni multi-ruolo e revoca le eventuali sessioni attive."""
+    uname = (username or "").strip()
+    if not uname:
+        return False
+    now_str = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
+    with get_connection() as conn:
+        conn.execute("DELETE FROM dipendenti_ruoli WHERE username = ?", (uname,))
+        conn.execute("DELETE FROM account_lockouts WHERE LOWER(username) = ?", (uname.lower(),))
+        conn.execute(
+            """
+            UPDATE active_sessions
+            SET revoked = 1, revoked_by = 'user_deleted', revoked_at = ?
+            WHERE username = ? AND revoked = 0
+            """,
+            (now_str, uname),
+        )
+        cur = conn.execute("DELETE FROM dipendenti WHERE username = ?", (uname,))
+        conn.commit()
+        return cur.rowcount > 0
 
 # ==============================================================================
 # STATO EMAIL ELABORATE (ISOLAMENTO PER UTENTE)

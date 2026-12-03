@@ -5,7 +5,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 
-from src.api.schemas import AggiornaAssegnazioniRequest, AggiornaPolicyRuleRequest
+from src.api.schemas import AggiornaAssegnazioniRequest, AggiornaPolicyRuleRequest, CreaDipendenteRequest
 from src.core.auth import CurrentUser
 from src.core.capabilities import require_admin, require_department
 from src.core.database import (
@@ -20,7 +20,7 @@ from src.core.database import (
     revoca_sessione_jwt,
     revoca_tutte_sessioni_utente,
     salva_policy_rule_db,
-    statistiche_sicurezza,
+    statistiche_sicurezza, elimina_dipendente, crea_dipendente,
 )
 from src.core.policy_engine import (
     AutonomyLevel,
@@ -290,3 +290,60 @@ def api_esporta_audit_sicurezza(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="supervisorhq_audit_{ts_file}.csv"'},
     )
+
+@router.post("/utenti")
+def api_crea_utente_admin(
+    req: CreaDipendenteRequest,
+    user: CurrentUser = Depends(require_admin()),
+):
+    """Crea un nuovo account dipendente da GUI Admin e registra l'evento nel Mini-SIEM."""
+    try:
+        creato = crea_dipendente(
+            username=req.username,
+            password=req.password,
+            nome_completo=req.nome_completo,
+            ruolo=req.ruolo,
+            reparto=req.reparto,
+        )
+        registra_evento_sicurezza(
+            modulo="RBAC_ADMIN",
+            livello_rischio="ALTO",
+            azione="USER_CREATED",
+            dettaglio=(
+                f"Nuovo utente '{creato['username']}' creato "
+                f"(ruolo={creato['ruolo']}, reparto={creato['reparto']})."
+            ),
+            utente_o_mittente=user.username,
+            contesto="admin_panel",
+        )
+        return {"status": "ok", "dati": creato}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/utenti/{target_username}")
+def api_elimina_utente_admin(
+    target_username: str,
+    user: CurrentUser = Depends(require_admin()),
+):
+    """Elimina un dipendente dal sistema e invalida i suoi token JWT (solo Admin)."""
+    target = target_username.strip()
+    if target.lower() == user.username.lower():
+        raise HTTPException(
+            status_code=400,
+            detail="Non puoi eliminare il tuo stesso account amministratore mentre sei connesso.",
+        )
+
+    eliminato = elimina_dipendente(target)
+    if not eliminato:
+        raise HTTPException(status_code=404, detail=f"Utente '{target}' non trovato.")
+
+    registra_evento_sicurezza(
+        modulo="RBAC_ADMIN",
+        livello_rischio="ALTO",
+        azione="USER_DELETED",
+        dettaglio=f"Account dipendente '{target}' eliminato e sessioni revocate.",
+        utente_o_mittente=user.username,
+        contesto="admin_panel",
+    )
+    return {"status": "ok", "messaggio": f"Utente '{target}' eliminato con successo."}

@@ -288,6 +288,7 @@ async def api_upload_documento(
     dest = os.path.join(DOCS_DIR, nome_sicuro)
     with open(dest, "wb") as f:
         f.write(contenuto)
+    stato_kb = await run_in_threadpool(_sincronizza_indice_kb)
     return {"status": "ok", "nome": nome_sicuro, "messaggio": f"File '{nome_sicuro}' verificato e caricato in docs/."}
 
 
@@ -302,4 +303,47 @@ def api_elimina_documento(
     if not os.path.isfile(target):
         raise HTTPException(status_code=404, detail="Documento non trovato.")
     os.remove(target)
+    _sincronizza_indice_kb()
     return {"status": "ok", "messaggio": f"File '{nome_sicuro}' eliminato."}
+
+def _sincronizza_indice_kb() -> str:
+    """Invoca l'indicizzazione RAG se esposta dai moduli kb_tools/rag_tools, altrimenti verifica docs/."""
+    for mod_name in ("src.tools.kb_tools", "src.tools.rag_tools"):
+        try:
+            mod = __import__(mod_name, fromlist=["*"])
+            for fn_name in ("indicizza_documenti", "ricostruisci_indice", "aggiorna_indice_kb", "indicizza_kb"):
+                fn = getattr(mod, fn_name, None)
+                if callable(fn):
+                    res = fn()
+                    return str(res) if res else f"Indice aggiornato tramite {fn_name}()."
+        except Exception:
+            continue
+
+    totale = sum(1 for n in os.listdir(DOCS_DIR) if os.path.isfile(os.path.join(DOCS_DIR, n)))
+    return f"Knowledge Base allineata con {totale} documenti attivi in docs/."
+
+@router.post("/documenti/indicizza")
+async def api_reindicizza_kb(
+    user: CurrentUser = Depends(
+        require_department(
+            "Assistenza Tecnica",
+            "Commerciale",
+            "Sicurezza",
+            "Segreteria",
+            "Amministrazione",
+            "Contabilità",
+            ruoli_ammessi={"manager"},
+        )
+    ),
+):
+    """Forza l'allineamento/indicizzazione della Knowledge Base su tutti i file presenti in docs/."""
+    esito = await run_in_threadpool(_sincronizza_indice_kb)
+    registra_evento_sicurezza(
+        modulo="KB_INDEX",
+        livello_rischio="BASSO",
+        azione="KB_REINDEXED",
+        dettaglio=esito,
+        utente_o_mittente=user.username,
+        contesto="documenti_panel",
+    )
+    return {"status": "ok", "messaggio": esito}

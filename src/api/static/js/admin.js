@@ -1,4 +1,4 @@
-import { apiFetch, getToken } from './api.js';
+import { apiFetch, getToken, indicizzaKnowledgeBase } from './api.js';
 import { gestisciSessioneScaduta } from './main.js';
 import { haTool } from './capabilities_ui.js';
 
@@ -1615,5 +1615,26 @@ export async function esportaAuditSicurezza(formato = 'csv') {
         URL.revokeObjectURL(url);
     } catch (err) {
         alert(`Errore esportazione audit (${formato.toUpperCase()}): ${err.message}`);
+    }
+}
+
+export async function reindicizzaKnowledgeBase() {
+    const btn = document.getElementById('btn_reindex_kb');
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Indicizzazione...';
+    }
+    try {
+        const res = await indicizzaKnowledgeBase();
+        alert(res.messaggio || 'Knowledge Base re-indicizzata con successo.');
+        await caricaDocumenti();
+    } catch (err) {
+        if (handleAdminError(err)) return;
+        alert(`Errore indicizzazione KB: ${err.message}`);
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = '🔄 Re-indicizza KB';
+        }
     }
 }

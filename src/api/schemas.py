@@ -10,6 +10,12 @@ class LoginRequest(BaseModel):
 class AggiornaAssegnazioniRequest(BaseModel):
     assegnazioni: list[dict[str, str]]
 
+class CreaDipendenteRequest(BaseModel):
+    username: str
+    password: str
+    nome_completo: str
+    ruolo: str = "operatore"
+    reparto: str = "Generale"
 
 class AggiornaPolicyRuleRequest(BaseModel):
     allowed_roles: list[str]

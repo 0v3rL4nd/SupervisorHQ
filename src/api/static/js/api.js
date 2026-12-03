@@ -96,3 +96,26 @@ export async function sbloccaAccountLockout(username) {
         true
     );
 }
+
+export async function creaUtenteAdmin(payload) {
+    return apiFetch(
+        '/api/v1/amministrazione/utenti',
+        {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        },
+        true
+    );
+}
+
+export async function eliminaUtenteAdmin(username) {
+    return apiFetch(
+        `/api/v1/amministrazione/utenti/${encodeURIComponent(username)}`,
+        { method: 'DELETE' },
+        true
+    );
+}
+
+export async function indicizzaKnowledgeBase() {
+    return apiFetch('/api/v1/amministrazione/documenti/indicizza', { method: 'POST' }, true);
+}
