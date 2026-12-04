@@ -11,6 +11,7 @@ import {
     ripristinaPolicyDefault,
     caricaSessioniSoc,
 } from './capabilities_ui.js';
+import { caricaStoricoChatInterna } from './admin_inbox_chat.js';
 import {
     caricaTuttiDatiAdmin,
     sincronizzaInbox,
@@ -33,6 +34,15 @@ import {
     esportaAuditSicurezza,
     reindicizzaKnowledgeBase,
 } from './admin.js';
+
+import {
+    caricaBlackboardECrm,
+    caricaBlackboard,
+    renderBlackboard,
+    caricaCrmClienti,
+    renderCrmClienti,
+    salvaClienteCrm,
+} from './admin_blackboard_crm.js';
 
 /* --- TEMA DARK / LIGHT --- */
 function applicaTema(tema) {
@@ -74,6 +84,12 @@ function attivaTab(tabId) {
     const titleEl = document.getElementById('active_section_title');
     if (titleEl && titolo) {
         titleEl.textContent = titolo;
+    }
+    if (tabId === 'tab_chat') {
+        caricaStoricoChatInterna();
+    }
+    if (tabId === 'tab_blackboard_crm') {
+        caricaBlackboardECrm();
     }
 }
 
@@ -210,6 +226,13 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn_crea_fattura')?.addEventListener('click', creaFattura);
     document.getElementById('btn_crea_soluzione')?.addEventListener('click', creaSoluzioneAdmin);
     document.getElementById('btn_send_chat')?.addEventListener('click', () => inviaChatInterna());
+    document.getElementById('btn_refresh_chat_storico')?.addEventListener('click', caricaStoricoChatInterna);
+    document.getElementById('chat_input')?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            inviaChatInterna();
+        }
+    });
     document.getElementById('btn_refresh_verbali')?.addEventListener('click', caricaVerbali);
     document.getElementById('btn_analizza_verbale')?.addEventListener('click', inviaVerbaleTesto);
     document.getElementById('btn_upload_verbale')?.addEventListener('click', caricaFileVerbale);
@@ -232,4 +255,16 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn_reset_policy')?.addEventListener('click', ripristinaPolicyDefault);
 
     document.getElementById('btn_reindex_kb')?.addEventListener('click', reindicizzaKnowledgeBase);
+
+    document.getElementById('btn_refresh_blackboard')?.addEventListener('click', caricaBlackboard);
+    document.getElementById('filtro_blackboard')?.addEventListener('input', renderBlackboard);
+    document.getElementById('btn_chiudi_bb_dettaglio')?.addEventListener('click', () => {
+        document.getElementById('bb_dettaglio_box')?.classList.add('hidden');
+    });
+    document.getElementById('btn_refresh_crm')?.addEventListener('click', caricaCrmClienti);
+    document.getElementById('filtro_crm')?.addEventListener('input', renderCrmClienti);
+    document.getElementById('btn_salva_crm')?.addEventListener('click', salvaClienteCrm);
+    document.getElementById('btn_chiudi_crm_dettaglio')?.addEventListener('click', () => {
+        document.getElementById('crm_dettaglio_box')?.classList.add('hidden');
+    });
 });

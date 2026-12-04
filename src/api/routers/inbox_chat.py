@@ -1,6 +1,8 @@
 import traceback
 import ollama
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel
 
 from src.api.deps import CACHE_EMAIL_PER_UTENTE, ufficio
 from src.api.schemas import (
@@ -11,12 +13,18 @@ from src.api.schemas import (
 from src.core.auth import CurrentUser
 from src.core.capabilities import get_current_employee, require_admin, require_department
 from src.core.database import (
+    aggiorna_profilo_crm,
     elimina_email_elaborata,
+    lista_clienti_crm,
+    lista_task_collaborativi,
     lista_tutti_ticket,
+    ottieni_contesto_crm_cliente,
     ottieni_email_elaborata,
+    ottieni_storico_chat_interna,
     ottieni_tutte_le_soluzioni,
     salva_email_elaborata,
 )
+from src.core.llm_router import ottieni_stato_router_llm
 from src.core.policy_pep import PolicyDeniedError
 from src.core.security_guard import analizza_sicurezza_testo, ispeziona_output_dlp
 from src.tools.billing_tools import ottieni_tutte_le_fatture
@@ -29,8 +37,125 @@ from src.tools.email_tools import (
     segna_email_come_letta,
 )
 from src.tools.kb_tools import tool_kb_search_rbac
+from src.workflow.peer_orchestrator import esegui_collaborazione_multi_agente
 
 router = APIRouter(prefix="/api/v1/amministrazione", tags=["Inbox Gmail & Chat Interna AI"])
+
+
+class RichiestaCollaborativa(BaseModel):
+    domanda: str
+    session_id: str = "default"
+
+
+class AggiornaCrmRequest(BaseModel):
+    email_cliente: str
+    ragione_sociale: str | None = None
+    tier_cliente: str = "STANDARD"
+    nota_aggiuntiva: str | None = None
+
+
+# --- MEMORIA CONVERSAZIONALE, BLACKBOARD & CRM CLIENTI ---
+@router.get("/chat/storico")
+def api_storico_chat_interna(
+    session_id: str = Query("default"),
+    limite: int = Query(30, ge=1, le=100),
+    user: CurrentUser = Depends(get_current_employee),
+):
+    """Restituisce la cronologia persistente della Chat Interna dell'utente autenticato."""
+    messaggi = ottieni_storico_chat_interna(username=user.username, session_id=session_id, limite=limite)
+    return {"status": "ok", "session_id": session_id, "dati": messaggi}
+
+
+@router.post("/collaborazione/esegui")
+async def api_esegui_collaborazione(
+    req: RichiestaCollaborativa,
+    user: CurrentUser = Depends(get_current_employee),
+):
+    """
+    Attiva la BlackboardCollaborativa con consultazione peer-to-peer tra i 7 agenti,
+    memoria conversazionale persistente, contesto CRM cliente e telemetria latency_ms.
+    """
+    domanda = (req.domanda or "").strip()
+    if not domanda:
+        raise HTTPException(status_code=400, detail="Inserisci una richiesta valida.")
+
+    chk = await run_in_threadpool(
+        analizza_sicurezza_testo,
+        domanda,
+        f"collaborazione_multi_agente ({user.username})",
+    )
+    if not chk["sicuro"]:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Richiesta bloccata dal Semantic Firewall ({chk['livello_rischio']}): {chk['motivo']}",
+        )
+
+    esito = await run_in_threadpool(
+        esegui_collaborazione_multi_agente,
+        username=user.username,
+        domanda=domanda,
+        user=user,
+        session_id=req.session_id,
+        salva_in_chat=True,
+    )
+    return {"status": "ok", **esito}
+
+
+@router.get("/collaborazione/storico")
+def api_storico_blackboard(
+    limite: int = Query(40, ge=1, le=100),
+    user: CurrentUser = Depends(get_current_employee),
+):
+    """Restituisce i task collaborativi multi-agente salvati nella Blackboard."""
+    return {"status": "ok", "dati": lista_task_collaborativi(limite=limite)}
+
+
+@router.get("/crm/clienti")
+def api_lista_crm_clienti(
+    limite: int = Query(100, ge=1, le=200),
+    user: CurrentUser = Depends(get_current_employee),
+):
+    """Restituisce l'anagrafica unificata dei clienti CRM con conteggio ticket e fatture."""
+    return {"status": "ok", "dati": lista_clienti_crm(limite=limite)}
+
+
+@router.post("/crm/clienti")
+def api_salva_cliente_crm(
+    req: AggiornaCrmRequest,
+    user: CurrentUser = Depends(get_current_employee),
+):
+    """Crea o aggiorna una scheda cliente CRM aggiungendo una nota storica datata (validata dal firewall)."""
+    email = (req.email_cliente or "").strip().lower()
+    if "@" not in email:
+        raise HTTPException(status_code=400, detail="Inserisci un indirizzo email cliente valido.")
+
+    ragione_sociale = (req.ragione_sociale or "").strip() or None
+    nota = (req.nota_aggiuntiva or "").strip() or None
+    testo_verifica = "\n".join(filter(None, [ragione_sociale, nota]))
+    if testo_verifica:
+        chk = analizza_sicurezza_testo(testo_verifica, contesto=f"aggiornamento_crm ({user.username})")
+        if not chk["sicuro"]:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Contenuto CRM bloccato dal Semantic Firewall ({chk['livello_rischio']}): {chk['motivo']}",
+            )
+
+    aggiorna_profilo_crm(
+        email_cliente=email,
+        ragione_sociale=ragione_sociale,
+        tier_cliente=(req.tier_cliente or "STANDARD").strip().upper(),
+        nota_aggiuntiva=nota,
+    )
+    return {"status": "ok", "messaggio": f"Scheda CRM aggiornata per {email}."}
+
+
+@router.get("/crm/clienti/{email_cliente}")
+def api_dettaglio_cliente_crm(
+    email_cliente: str,
+    user: CurrentUser = Depends(get_current_employee),
+):
+    """Restituisce profilo CRM, note storiche, ultimi ticket e fatture del cliente."""
+    return {"status": "ok", "dati": ottieni_contesto_crm_cliente(email_cliente)}
 
 
 # --- INBOX GMAIL HITL ---
@@ -371,3 +496,8 @@ def chat_assistente_interno(
         print(f"❌ [ERRORE CHAT]: {str(e)}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/llm/router-status")
+def api_stato_router_llm(user: CurrentUser = Depends(get_current_employee)):
+    """Restituisce i provider e i modelli configurati per ciascuna fascia di complessità (low/medium/high)."""
+    return {"status": "ok", "dati": ottieni_stato_router_llm()}

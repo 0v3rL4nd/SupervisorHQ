@@ -27,10 +27,22 @@ export function renderDocumenti() {
         tdDim.textContent = `${d.dimensione_kb} KB`;
 
         const tdSec = document.createElement('td');
+        const livello = (d.livello_riservatezza || 'INTERNO').toUpperCase();
+        const reparti = Array.isArray(d.reparti_autorizzati) && d.reparti_autorizzati.length
+            ? d.reparti_autorizzati.join(', ')
+            : 'Tutti';
+        const badgeCls = livello === 'CONFIDENZIALE'
+            ? 'badge-err'
+            : (livello === 'RISERVATO' ? 'badge-warn' : 'badge-ok');
+
         const badge = document.createElement('span');
-        badge.className = 'badge badge-ok';
-        badge.textContent = '🛡️ Verificato · KB';
-        tdSec.appendChild(badge);
+        badge.className = `badge ${badgeCls}`;
+        badge.textContent = `🛡️ ${livello}`;
+
+        const subAcl = document.createElement('div');
+        subAcl.className = 'cell-sub';
+        subAcl.textContent = `Reparti: ${reparti}`;
+        tdSec.append(badge, subAcl);
 
         const tdAz = document.createElement('td');
         tdAz.className = 'action-group';
@@ -107,8 +119,13 @@ export async function caricaNuovoDocumento() {
     const btn = document.getElementById('btn_upload_documento');
     if (!input || !input.files.length) return alert('Seleziona un file PDF, DOCX, TXT, MD o CSV.');
 
+    const selLivello = document.getElementById('doc_acl_level');
+    const selReparto = document.getElementById('doc_acl_dept');
+
     const formData = new FormData();
     formData.append('file', input.files[0]);
+    formData.append('livello_riservatezza', selLivello?.value || 'INTERNO');
+    formData.append('reparti_autorizzati', selReparto?.value || 'Tutti');
 
     btn.disabled = true;
     btn.textContent = 'Verifica & Upload...';
@@ -126,6 +143,8 @@ export async function caricaNuovoDocumento() {
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || `Errore HTTP ${res.status}`);
         input.value = '';
+        if (selLivello) selLivello.value = 'INTERNO';
+        if (selReparto) selReparto.value = 'Tutti';
         await caricaDocumenti();
     } catch (err) {
         alert(`Upload rifiutato: ${err.message}`);

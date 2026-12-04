@@ -56,6 +56,19 @@ from src.core.db.users import (
     ottieni_dipendente,
 )
 
+from src.core.db.memory_repo import (
+    aggiorna_profilo_crm,
+    imposta_acl_documento,
+    ottieni_acl_documento,
+    ottieni_contesto_crm_cliente,
+    ottieni_storico_chat_interna,
+    salva_messaggio_chat_interna,
+    salva_stato_blackboard,
+    utente_puo_leggere_documento,
+    lista_clienti_crm,
+    lista_task_collaborativi
+)
+
 __all__ = [
     "BASE_DIR",
     "DB_PATH",
@@ -102,4 +115,14 @@ __all__ = [
     "registra_tentativo_login_fallito",
     "reset_lockout_account",
     "lista_account_bloccati",
+    "aggiorna_profilo_crm",
+    "imposta_acl_documento",
+    "ottieni_acl_documento",
+    "ottieni_contesto_crm_cliente",
+    "ottieni_storico_chat_interna",
+    "salva_messaggio_chat_interna",
+    "salva_stato_blackboard",
+    "utente_puo_leggere_documento",
+    "lista_clienti_crm",
+    "lista_task_collaborativi",
 ]

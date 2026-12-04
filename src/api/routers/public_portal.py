@@ -24,6 +24,9 @@ def serve_dashboard():
         return f.read()
 
 
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+
 @router.get("/verbali")
 def serve_verbali_workspace():
     """Reindirizza i vecchi link /verbali alla Single Page App unificata."""

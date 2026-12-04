@@ -1,0 +1,341 @@
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Literal, Optional
+
+import ollama
+
+from src.core.database import registra_evento_sicurezza
+
+TaskComplexity = Literal["low", "medium", "high"]
+
+
+@dataclass(frozen=True)
+class LLMRouteConfig:
+    complexity: TaskComplexity
+    provider: str
+    model: str
+    temperature: float
+    num_ctx: int
+    timeout_sec: float
+
+
+@dataclass
+class LLMResponse:
+    content: str
+    provider: str
+    model: str
+    complexity: TaskComplexity
+    latency_ms: int
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    fallback_used: bool = False
+
+
+def _default_model() -> str:
+    return os.getenv("OLLAMA_MODEL", "qwen2.5:14b").strip() or "qwen2.5:14b"
+
+
+def risolvi_configurazione_rotta(complexity: TaskComplexity = "medium") -> LLMRouteConfig:
+    """
+    Risolve provider, modello e parametri in base alla complessità del task
+    leggendo le variabili d'ambiente con fallback sicuro su Ollama locale.
+    """
+    base_model = _default_model()
+    tier = complexity.lower().strip()
+
+    if tier == "low":
+        provider = os.getenv("LLM_PROVIDER_LOW", os.getenv("LLM_PROVIDER", "ollama")).strip().lower()
+        model = os.getenv("LLM_MODEL_LOW", os.getenv("OLLAMA_MODEL_LOW", base_model)).strip() or base_model
+        return LLMRouteConfig(
+            complexity="low",
+            provider=provider,
+            model=model,
+            temperature=float(os.getenv("LLM_TEMP_LOW", "0.1")),
+            num_ctx=int(os.getenv("LLM_CTX_LOW", "4096")),
+            timeout_sec=float(os.getenv("LLM_TIMEOUT_LOW", "30")),
+        )
+
+    if tier == "high":
+        provider = os.getenv("LLM_PROVIDER_HIGH", os.getenv("LLM_PROVIDER", "ollama")).strip().lower()
+        model = os.getenv("LLM_MODEL_HIGH", os.getenv("OLLAMA_MODEL_HIGH", base_model)).strip() or base_model
+        return LLMRouteConfig(
+            complexity="high",
+            provider=provider,
+            model=model,
+            temperature=float(os.getenv("LLM_TEMP_HIGH", "0.25")),
+            num_ctx=int(os.getenv("LLM_CTX_HIGH", "8192")),
+            timeout_sec=float(os.getenv("LLM_TIMEOUT_HIGH", "90")),
+        )
+
+    provider = os.getenv("LLM_PROVIDER_MEDIUM", os.getenv("LLM_PROVIDER", "ollama")).strip().lower()
+    model = os.getenv("LLM_MODEL_MEDIUM", os.getenv("OLLAMA_MODEL_MEDIUM", base_model)).strip() or base_model
+    return LLMRouteConfig(
+        complexity="medium",
+        provider=provider,
+        model=model,
+        temperature=float(os.getenv("LLM_TEMP_MEDIUM", "0.15")),
+        num_ctx=int(os.getenv("LLM_CTX_MEDIUM", "8192")),
+        timeout_sec=float(os.getenv("LLM_TIMEOUT_MEDIUM", "60")),
+    )
+
+
+def _call_ollama(
+    cfg: LLMRouteConfig,
+    messages: list[dict[str, str]],
+    json_mode: bool = False,
+) -> tuple[str, int, int]:
+    kwargs: dict[str, Any] = {
+        "model": cfg.model,
+        "messages": messages,
+        "options": {
+            "temperature": cfg.temperature,
+            "num_ctx": cfg.num_ctx,
+        },
+    }
+    if json_mode:
+        kwargs["format"] = "json"
+
+    resp = ollama.chat(**kwargs)
+    content = str(resp["message"]["content"]).strip()
+    prompt_tok = int(resp.get("prompt_eval_count") or 0)
+    comp_tok = int(resp.get("eval_count") or 0)
+    return content, prompt_tok, comp_tok
+
+
+def _call_gemini_rest(
+    cfg: LLMRouteConfig,
+    messages: list[dict[str, str]],
+    json_mode: bool = False,
+) -> tuple[str, int, int]:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY non configurata.")
+
+    system_parts: list[str] = []
+    contents: list[dict[str, Any]] = []
+    for m in messages:
+        role = m.get("role", "user")
+        txt = m.get("content", "")
+        if role == "system":
+            system_parts.append(txt)
+        else:
+            gemini_role = "model" if role == "assistant" else "user"
+            contents.append({"role": gemini_role, "parts": [{"text": txt}]})
+
+    payload: dict[str, Any] = {
+        "contents": contents,
+        "generationConfig": {
+            "temperature": cfg.temperature,
+        },
+    }
+    if system_parts:
+        payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+    if json_mode:
+        payload["generationConfig"]["responseMimeType"] = "application/json"
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{cfg.model}:generateContent?key={api_key}"
+    )
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=cfg.timeout_sec) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    candidates = data.get("candidates") or []
+    parts = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
+    text = "".join(p.get("text", "") for p in parts).strip()
+    usage = data.get("usageMetadata") or {}
+    return (
+        text,
+        int(usage.get("promptTokenCount") or 0),
+        int(usage.get("candidatesTokenCount") or 0),
+    )
+
+
+def _call_openai_compatible(
+    cfg: LLMRouteConfig,
+    messages: list[dict[str, str]],
+    json_mode: bool = False,
+) -> tuple[str, int, int]:
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    if not api_key and "api.openai.com" in base_url:
+        raise RuntimeError("OPENAI_API_KEY non configurata.")
+
+    payload: dict[str, Any] = {
+        "model": cfg.model,
+        "messages": messages,
+        "temperature": cfg.temperature,
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=cfg.timeout_sec) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    choices = data.get("choices") or []
+    text = str((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+    usage = data.get("usage") or {}
+    return (
+        text,
+        int(usage.get("prompt_tokens") or 0),
+        int(usage.get("completion_tokens") or 0),
+    )
+
+
+def _esegui_su_provider(
+    cfg: LLMRouteConfig,
+    messages: list[dict[str, str]],
+    json_mode: bool,
+) -> tuple[str, int, int]:
+    if cfg.provider == "gemini":
+        return _call_gemini_rest(cfg, messages, json_mode=json_mode)
+    if cfg.provider in {"openai", "openai_compatible"}:
+        return _call_openai_compatible(cfg, messages, json_mode=json_mode)
+    return _call_ollama(cfg, messages, json_mode=json_mode)
+
+
+def genera_risposta_llm(
+    *,
+    prompt: Optional[str] = None,
+    messages: Optional[list[dict[str, str]]] = None,
+    system_prompt: Optional[str] = None,
+    complexity: TaskComplexity = "medium",
+    json_mode: bool = False,
+    caller: str = "system",
+    username: str = "sistema",
+    log_telemetry: bool = True,
+) -> LLMResponse:
+    """
+    Factory/Router centrale per tutte le chiamate LLM:
+    - Instrada automaticamente su provider/modello configurato per `complexity` ('low', 'medium', 'high').
+    - Se il provider primario fallisce (es. API key assente o rete down), esegue fallback su Ollama locale.
+    - Registra modello, latenza (ms) e token nel Mini-SIEM per benchmarking e audit.
+    """
+    msg_list: list[dict[str, str]] = []
+    if messages:
+        msg_list = list(messages)
+    else:
+        if system_prompt:
+            msg_list.append({"role": "system", "content": system_prompt})
+        if prompt is not None:
+            msg_list.append({"role": "user", "content": prompt})
+
+    if not msg_list:
+        raise ValueError("Fornire `prompt` oppure `messages` a genera_risposta_llm.")
+
+    cfg = risolvi_configurazione_rotta(complexity)
+    t0 = time.perf_counter()
+    fallback_used = False
+    used_provider = cfg.provider
+    used_model = cfg.model
+
+    try:
+        text, p_tok, c_tok = _esegui_su_provider(cfg, msg_list, json_mode=json_mode)
+    except Exception as primary_err:
+        fallback_model = _default_model()
+        if cfg.provider == "ollama" and cfg.model == fallback_model:
+            if log_telemetry:
+                registra_evento_sicurezza(
+                    modulo="LLM_ROUTER",
+                    livello_rischio="MEDIO",
+                    azione="LLM_CALL_ERROR",
+                    dettaglio=f"Caller={caller} | Tier={complexity} | Modello={cfg.model} | Errore: {primary_err}",
+                    utente_o_mittente=username,
+                    contesto=caller,
+                )
+            raise
+
+        fallback_cfg = LLMRouteConfig(
+            complexity=cfg.complexity,
+            provider="ollama",
+            model=fallback_model,
+            temperature=cfg.temperature,
+            num_ctx=cfg.num_ctx,
+            timeout_sec=cfg.timeout_sec,
+        )
+        fallback_used = True
+        used_provider = "ollama"
+        used_model = fallback_model
+
+        if log_telemetry:
+            registra_evento_sicurezza(
+                modulo="LLM_ROUTER",
+                livello_rischio="MEDIO",
+                azione="LLM_FALLBACK",
+                dettaglio=(
+                    f"Caller={caller} | Fallback da {cfg.provider}:{cfg.model} a ollama:{fallback_model} "
+                    f"per errore: {primary_err}"
+                ),
+                utente_o_mittente=username,
+                contesto=caller,
+            )
+
+        text, p_tok, c_tok = _call_ollama(fallback_cfg, msg_list, json_mode=json_mode)
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+
+    if log_telemetry:
+        registra_evento_sicurezza(
+            modulo="LLM_ROUTER",
+            livello_rischio="BASSO",
+            azione="LLM_CALL_COMPLETED",
+            dettaglio=(
+                f"Caller={caller} | Tier={complexity} | Provider={used_provider}:{used_model} "
+                f"| Latency={latency_ms}ms | Tokens={p_tok}+{c_tok} | Fallback={fallback_used}"
+            ),
+            utente_o_mittente=username,
+            contesto=caller,
+        )
+
+    return LLMResponse(
+        content=text,
+        provider=used_provider,
+        model=used_model,
+        complexity=cfg.complexity,
+        latency_ms=latency_ms,
+        prompt_tokens=p_tok,
+        completion_tokens=c_tok,
+        fallback_used=fallback_used,
+    )
+
+
+def ottieni_stato_router_llm() -> dict[str, Any]:
+    """Restituisce la configurazione attiva delle tre fasce di complessità per diagnostica/API."""
+    tiers = {}
+    for tier in ("low", "medium", "high"):
+        c = risolvi_configurazione_rotta(tier)  # type: ignore[arg-type]
+        tiers[tier] = {
+            "provider": c.provider,
+            "model": c.model,
+            "temperature": c.temperature,
+            "num_ctx": c.num_ctx,
+            "timeout_sec": c.timeout_sec,
+        }
+    return {
+        "default_local_model": _default_model(),
+        "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "openai_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
+        "tiers": tiers,
+    }

@@ -1,6 +1,6 @@
 import os
 import traceback
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 
@@ -23,9 +23,12 @@ from src.core.database import (
     aggiorna_azione_verbale,
     aggiorna_stato_azione_verbale,
     elimina_verbale,
+    imposta_acl_documento,
     lista_verbali,
+    ottieni_acl_documento,
     ottieni_azione_verbale,
     registra_evento_sicurezza,
+    utente_puo_leggere_documento,
 )
 from src.core.security_guard import (
     MAX_FILE_SIZE_BYTES,
@@ -34,6 +37,7 @@ from src.core.security_guard import (
     valida_magic_bytes_upload,
 )
 from src.tools.document_parser import estrai_testo_da_bytes
+
 
 router = APIRouter(prefix="/api/v1/amministrazione", tags=["Verbali HITL & Archivio Documenti"])
 
@@ -212,16 +216,28 @@ def api_elimina_verbale(
 # --- ARCHIVIO DOCUMENTI AZIENDALI (cartella docs/ & Knowledge Base) ---
 @router.get("/documenti")
 def api_lista_documenti(user: CurrentUser = Depends(get_current_employee)):
-    """Tutti i dipendenti autenticati possono consultare l'elenco dei documenti aziendali."""
+    """Restituisce i documenti aziendali filtrati in base all'ACL di reparto e ruolo dell'utente."""
+    assegnazioni_utente = [a.model_dump() for a in user.tutte_le_assegnazioni()]
     files = []
     for nome in sorted(os.listdir(DOCS_DIR)):
         full = os.path.join(DOCS_DIR, nome)
-        if os.path.isfile(full):
-            stat = os.stat(full)
-            files.append({
-                "nome": nome,
-                "dimensione_kb": round(stat.st_size / 1024, 1),
-            })
+        if not os.path.isfile(full):
+            continue
+        ok, _ = utente_puo_leggere_documento(nome, assegnazioni_utente, is_admin=user.is_admin)
+        if not ok:
+            continue
+        acl = ottieni_acl_documento(nome) or {
+            "livello_riservatezza": "INTERNO",
+            "reparti_autorizzati": ["Tutti"],
+            "ruoli_autorizzati": ["admin", "manager", "operatore"],
+        }
+        stat = os.stat(full)
+        files.append({
+            "nome": nome,
+            "dimensione_kb": round(stat.st_size / 1024, 1),
+            "livello_riservatezza": acl["livello_riservatezza"],
+            "reparti_autorizzati": acl["reparti_autorizzati"] or ["Tutti"],
+        })
     return {"status": "ok", "dati": files}
 
 
@@ -230,19 +246,36 @@ def api_download_documento(
     nome_file: str,
     user: CurrentUser = Depends(get_current_employee),
 ):
-    """Download autenticato con protezione anti-path-traversal."""
+    """Download autenticato con protezione anti-path-traversal e verifica ACL per singolo documento."""
     nome_sicuro = os.path.basename(nome_file)
     target = os.path.abspath(os.path.join(DOCS_DIR, nome_sicuro))
     if os.path.commonpath([os.path.abspath(DOCS_DIR), target]) != os.path.abspath(DOCS_DIR):
         raise HTTPException(status_code=400, detail="Percorso file non valido.")
     if not os.path.isfile(target):
         raise HTTPException(status_code=404, detail="Documento non trovato.")
+
+    assegnazioni_utente = [a.model_dump() for a in user.tutte_le_assegnazioni()]
+    ok, motivo = utente_puo_leggere_documento(nome_sicuro, assegnazioni_utente, is_admin=user.is_admin)
+    if not ok:
+        registra_evento_sicurezza(
+            modulo="RAG_ACL",
+            livello_rischio="MEDIO",
+            azione="DOCUMENT_DOWNLOAD_DENIED",
+            dettaglio=motivo,
+            utente_o_mittente=user.username,
+            contesto=nome_sicuro,
+        )
+        raise HTTPException(status_code=403, detail=motivo)
+
     return FileResponse(path=target, filename=nome_sicuro)
 
 
 @router.post("/documenti/upload")
 async def api_upload_documento(
     file: UploadFile = File(...),
+    livello_riservatezza: str = Form("INTERNO"),
+    reparti_autorizzati: str = Form("Tutti"),
+    ruoli_autorizzati: str = Form("admin,manager,operatore"),
     user: CurrentUser = Depends(
         require_department(
             "Assistenza Tecnica",
@@ -255,7 +288,7 @@ async def api_upload_documento(
         )
     ),
 ):
-    """Solo Manager di reparto e Admin possono caricare nuovi documenti (Magic Bytes + Semantic Firewall)."""
+    """Solo Manager di reparto e Admin possono caricare nuovi documenti (Magic Bytes + Semantic Firewall + ACL)."""
     nome_sicuro = os.path.basename(file.filename or "").strip()
     if not nome_sicuro:
         raise HTTPException(status_code=400, detail="Nome file non valido.")
@@ -285,11 +318,48 @@ async def api_upload_documento(
                 detail=f"Upload bloccato dal Semantic Firewall ({check_sec['livello_rischio']}): {check_sec['motivo']}",
             )
 
+    livello_norm = (livello_riservatezza or "INTERNO").strip().upper()
+    if livello_norm not in {"PUBBLICO", "INTERNO", "RISERVATO", "CONFIDENZIALE"}:
+        livello_norm = "INTERNO"
+
+    reparti_list = [
+        r.strip()
+        for r in (reparti_autorizzati or "").split(",")
+        if r.strip() and r.strip().lower() != "tutti"
+    ]
+    ruoli_list = [
+        r.strip().lower()
+        for r in (ruoli_autorizzati or "").split(",")
+        if r.strip().lower() in {"admin", "manager", "operatore"}
+    ] or ["admin", "manager", "operatore"]
+
+    if livello_norm == "CONFIDENZIALE":
+        ruoli_list = [r for r in ruoli_list if r in {"admin", "manager"}] or ["admin", "manager"]
+
     dest = os.path.join(DOCS_DIR, nome_sicuro)
     with open(dest, "wb") as f:
         f.write(contenuto)
+
+    imposta_acl_documento(
+        filename=nome_sicuro,
+        reparti_autorizzati=reparti_list,
+        ruoli_autorizzati=ruoli_list,
+        livello_riservatezza=livello_norm,
+        caricato_da=user.username,
+    )
+
     stato_kb = await run_in_threadpool(_sincronizza_indice_kb)
-    return {"status": "ok", "nome": nome_sicuro, "messaggio": f"File '{nome_sicuro}' verificato e caricato in docs/."}
+    return {
+        "status": "ok",
+        "nome": nome_sicuro,
+        "filename": nome_sicuro,
+        "acl": {
+            "livello_riservatezza": livello_norm,
+            "reparti_autorizzati": reparti_list or ["Tutti"],
+            "ruoli_autorizzati": ruoli_list,
+        },
+        "messaggio": f"File '{nome_sicuro}' caricato con profilo ACL {livello_norm}. {stato_kb}",
+    }
 
 
 @router.delete("/documenti/{nome_file}")
@@ -306,6 +376,7 @@ def api_elimina_documento(
     _sincronizza_indice_kb()
     return {"status": "ok", "messaggio": f"File '{nome_sicuro}' eliminato."}
 
+
 def _sincronizza_indice_kb() -> str:
     """Invoca l'indicizzazione RAG se esposta dai moduli kb_tools/rag_tools, altrimenti verifica docs/."""
     for mod_name in ("src.tools.kb_tools", "src.tools.rag_tools"):
@@ -321,6 +392,7 @@ def _sincronizza_indice_kb() -> str:
 
     totale = sum(1 for n in os.listdir(DOCS_DIR) if os.path.isfile(os.path.join(DOCS_DIR, n)))
     return f"Knowledge Base allineata con {totale} documenti attivi in docs/."
+
 
 @router.post("/documenti/indicizza")
 async def api_reindicizza_kb(

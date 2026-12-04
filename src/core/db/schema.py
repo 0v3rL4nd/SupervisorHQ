@@ -177,6 +177,69 @@ def inizializza_database() -> None:
             """
         )
 
+        # 10. ACL granulare per singolo documento RAG
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS documenti_acl
+            (
+                filename TEXT PRIMARY KEY,
+                reparti_autorizzati_json TEXT NOT NULL,
+                ruoli_autorizzati_json TEXT NOT NULL,
+                livello_riservatezza TEXT NOT NULL DEFAULT 'INTERNO',
+                caricato_da TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+
+        # 11. Profilo CRM unificato per cliente
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS clienti_crm
+            (
+                email_cliente TEXT PRIMARY KEY,
+                ragione_sociale TEXT,
+                tier_cliente TEXT NOT NULL DEFAULT 'STANDARD',
+                note_storiche TEXT,
+                ultimo_contatto TEXT
+            )
+            """
+        )
+
+        # 12. Memoria conversazionale persistente (Chat Interna & Checkpoint sessioni)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chat_interna_messaggi
+            (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                session_id TEXT NOT NULL DEFAULT 'default',
+                ruolo_msg TEXT NOT NULL,
+                contenuto TEXT NOT NULL,
+                agenti_coinvolti_json TEXT,
+                latency_ms INTEGER,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+
+        # 13. Stato persistente dei task collaborativi multi-agente (Blackboard)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS task_collaborativi
+            (
+                task_id TEXT PRIMARY KEY,
+                richiedente TEXT NOT NULL,
+                stato TEXT NOT NULL DEFAULT 'IN_CORSO',
+                piano_json TEXT NOT NULL,
+                contributi_json TEXT NOT NULL,
+                delegation_chain_json TEXT NOT NULL,
+                iterazioni INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+
         # Seed Dipendenti (solo se la tabella è vuota)
         cursor.execute("SELECT COUNT(*) FROM dipendenti")
         if cursor.fetchone()[0] == 0:

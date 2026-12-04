@@ -180,6 +180,9 @@
                 <button class="side-link tab-btn" data-tab="tab_chat" data-module="chat_ai" data-title="Assistente Interno AI" type="button">
                     <span>💬</span> Chat Interna
                 </button>
+                <button class="side-link tab-btn" data-tab="tab_blackboard_crm" data-module="chat_ai" data-title="Blackboard Collaborativa & CRM Clienti" type="button">
+                    <span>🤝</span> Blackboard & CRM
+                </button>
             </div>
 
             <div class="sidebar-group" data-module="security_siem">
@@ -409,7 +412,7 @@
                 <div class="card-header">
                     <div>
                         <h2>Archivio Documenti Aziendali (Knowledge Base)</h2>
-                        <span class="text-muted small-text">Manuali, listini e procedure indicizzati per gli agenti AI</span>
+                        <span class="text-muted small-text">Manuali, listini e procedure indicizzati con controllo ACL per reparto e ruolo</span>
                     </div>
                     <div class="toolbar-inline">
                         <input type="text" id="filtro_documenti" placeholder="Cerca documento..." class="input-compact">
@@ -423,10 +426,25 @@
                     <h3 class="small-heading">Carica Nuovo Documento nella Knowledge Base</h3>
                     <div class="form-row" style="margin-bottom: 6px;">
                         <input type="file" id="doc_file_input" accept=".pdf,.docx,.txt,.md,.csv">
+                        <select id="doc_acl_level" class="select-compact" title="Livello di riservatezza">
+                            <option value="PUBBLICO">PUBBLICO (Tutti)</option>
+                            <option value="INTERNO" selected>INTERNO (Dipendenti)</option>
+                            <option value="RISERVATO">RISERVATO (Reparto)</option>
+                            <option value="CONFIDENZIALE">CONFIDENZIALE (Solo Manager/Admin)</option>
+                        </select>
+                        <select id="doc_acl_dept" class="select-compact" title="Reparto autorizzato">
+                            <option value="Tutti">Tutti i reparti</option>
+                            <option value="Direzione">Direzione</option>
+                            <option value="Amministrazione">Amministrazione</option>
+                            <option value="Commerciale">Commerciale</option>
+                            <option value="Assistenza Tecnica">Assistenza Tecnica</option>
+                            <option value="Segreteria">Segreteria</option>
+                            <option value="Sicurezza">Sicurezza</option>
+                        </select>
                         <button id="btn_upload_documento" class="btn btn-primary btn-sm btn-shrink" type="button">Carica & Verifica File</button>
                     </div>
                     <p class="text-muted small-text">
-                        Validazione automatica tramite Magic Bytes e Semantic Firewall (anti-poisoning RAG) prima dell'archiviazione.
+                        Validazione automatica tramite Magic Bytes e Semantic Firewall (anti-poisoning RAG) con enforcement ACL a livello di singolo documento.
                     </p>
                 </div>
 
@@ -436,7 +454,7 @@
                             <tr>
                                 <th>Documento</th>
                                 <th>Dimensione</th>
-                                <th>Stato Sicurezza</th>
+                                <th>Profilo ACL & Sicurezza</th>
                                 <th>Azioni</th>
                             </tr>
                         </thead>
@@ -536,17 +554,113 @@
             <!-- TAB CHAT INTERNA -->
             <div id="tab_chat" class="card admin-panel hidden" data-module="chat_ai">
                 <div class="card-header">
-                    <h2>Assistente Interno AI (Dati Live)</h2>
+                    <div>
+                        <h2>Assistente Interno AI & Collaborazione Multi-Agente</h2>
+                        <span class="text-muted small-text">Memoria persistente per sessione, contesto CRM automatico e consultazione peer-to-peer tra 7 agenti</span>
+                    </div>
+                    <div class="toolbar-inline">
+                        <span class="badge role-badge">7 Agenti Attivi</span>
+                        <button id="btn_refresh_chat_storico" class="btn btn-sm" type="button">🔄 Ricarica Storico</button>
+                    </div>
                 </div>
                 <div class="chips">
-                    <button class="btn btn-sm chip-chat" data-q="Quali ticket di assistenza sono ancora aperti o critici?" type="button">Ticket aperti</button>
-                    <button class="btn btn-sm chip-chat" data-q="Quali fatture risultano ancora da pagare?" type="button">Fatture aperte</button>
-                    <button class="btn btn-sm chip-chat" data-q="Quali appuntamenti abbiamo in agenda?" type="button">Prossimi eventi</button>
+                    <button class="btn btn-sm chip-chat" data-q="Quali ticket di assistenza sono ancora aperti o critici?" type="button">🛠️ Ticket aperti</button>
+                    <button class="btn btn-sm chip-chat" data-q="Quali fatture risultano ancora da pagare?" type="button">💰 Fatture aperte</button>
+                    <button class="btn btn-sm chip-chat" data-q="Analizza lo stato sicurezza Mini-SIEM, sessioni attive e verifica eventuali rischi GDPR." type="button">🛡️ Audit SOC & GDPR</button>
+                    <button class="btn btn-sm chip-chat" data-q="Fai un riepilogo operativo tra ticket attivi e azioni HITL da confermare nei verbali." type="button">📋 Stato Operativo</button>
                 </div>
                 <div id="chat_box" class="chat-box"></div>
                 <div class="form-row form-row-tight">
-                    <input type="text" id="chat_input" placeholder="Chiedi qualcosa su inbox, fatture, ticket o agenda...">
+                    <input type="text" id="chat_input" placeholder="Chiedi qualcosa su ticket, fatture, sicurezza SIEM, GDPR o cita l'email di un cliente...">
                     <button id="btn_send_chat" class="btn btn-primary btn-shrink" type="button">Invia</button>
+                </div>
+            </div>
+
+            <!-- TAB BLACKBOARD COLLABORATIVA & CRM CLIENTI -->
+            <div id="tab_blackboard_crm" class="card admin-panel hidden" data-module="chat_ai">
+                <div class="card-header">
+                    <div>
+                        <h2>Blackboard Collaborativa Multi-Agente</h2>
+                        <span class="text-muted small-text">Tracciamento esecuzioni peer-to-peer, catene di delega e contributi per singolo agente</span>
+                    </div>
+                    <div class="toolbar-inline">
+                        <input type="text" id="filtro_blackboard" placeholder="Filtra task ID, agente o utente..." class="input-compact">
+                        <button id="btn_refresh_blackboard" class="btn btn-sm" type="button">Aggiorna</button>
+                    </div>
+                </div>
+
+                <div class="table-wrap" style="margin-bottom: 16px;">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Task ID</th>
+                                <th>Richiedente</th>
+                                <th>Catena di Delega</th>
+                                <th>Consulti Peer</th>
+                                <th>Data</th>
+                                <th>Dettagli</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tbody_blackboard"></tbody>
+                    </table>
+                </div>
+
+                <div id="bb_dettaglio_box" class="card preview-box hidden" style="margin-bottom: 26px;">
+                    <div class="card-header">
+                        <strong id="bb_dettaglio_titolo">Dettaglio Task</strong>
+                        <button id="btn_chiudi_bb_dettaglio" class="btn btn-sm" type="button">Chiudi</button>
+                    </div>
+                    <div id="bb_dettaglio_contenuto" class="verbali-stack"></div>
+                </div>
+
+                <hr style="border: 0; border-top: 1px solid rgba(148, 163, 184, 0.16); margin: 22px 0;">
+
+                <div class="card-header">
+                    <div>
+                        <h2>Anagrafica & Memoria Clienti (CRM)</h2>
+                        <span class="text-muted small-text">Profili unificati iniettati automaticamente agli agenti quando un cliente viene menzionato</span>
+                    </div>
+                    <div class="toolbar-inline">
+                        <input type="text" id="filtro_crm" placeholder="Cerca cliente o tier..." class="input-compact">
+                        <button id="btn_refresh_crm" class="btn btn-sm" type="button">Aggiorna</button>
+                    </div>
+                </div>
+
+                <div class="form-row">
+                    <input type="email" id="crm_email" placeholder="Email cliente (es. cliente@azienda.it)">
+                    <input type="text" id="crm_ragione_sociale" placeholder="Ragione sociale / Nome">
+                    <select id="crm_tier" class="select-compact">
+                        <option value="STANDARD">STANDARD</option>
+                        <option value="PRO">PRO</option>
+                        <option value="ENTERPRISE">ENTERPRISE</option>
+                    </select>
+                </div>
+                <div class="form-row">
+                    <input type="text" id="crm_nota" placeholder="Aggiungi nota storica (es. Referente IT, contratto SLA attivo...)">
+                    <button id="btn_salva_crm" class="btn btn-primary btn-shrink" type="button">+ Salva Scheda CRM</button>
+                </div>
+
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Cliente</th>
+                                <th>Tier</th>
+                                <th>Storico Collegato</th>
+                                <th>Ultimo Contatto</th>
+                                <th>Azioni</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tbody_crm_clienti"></tbody>
+                    </table>
+                </div>
+
+                <div id="crm_dettaglio_box" class="card preview-box hidden" style="margin-top: 16px;">
+                    <div class="card-header">
+                        <strong id="crm_dettaglio_titolo">Scheda 360° Cliente</strong>
+                        <button id="btn_chiudi_crm_dettaglio" class="btn btn-sm" type="button">Chiudi</button>
+                    </div>
+                    <pre id="crm_dettaglio_note" class="preview-content"></pre>
                 </div>
             </div>
 

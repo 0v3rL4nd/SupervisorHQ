@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -11,11 +12,17 @@ import ollama
 from pydantic import BaseModel
 
 from src.core.auth import CurrentUser
-from src.core.database import get_connection, registra_evento_sicurezza
+from src.core.database import (
+    get_connection,
+    imposta_acl_documento,
+    ottieni_acl_documento,
+    registra_evento_sicurezza,
+    utente_puo_leggere_documento,
+)
 from src.core.security_guard import analizza_sicurezza_testo
 
 RUOLI_VALIDI = {"admin", "manager", "operatore"}
-CLASSIFICAZIONI_VALIDE = {"PUBBLICO", "INTERNO", "RISERVATO"}
+CLASSIFICAZIONI_VALIDE = {"PUBBLICO", "INTERNO", "RISERVATO", "CONFIDENZIALE"}
 EMBEDDING_MODEL_DEFAULT = "nomic-embed-text"
 
 
@@ -71,15 +78,21 @@ def init_rag_tables(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def _normalizza_ruoli(roles: Optional[Iterable[str]], uploader: CurrentUser) -> list[str]:
+def _normalizza_ruoli(
+    roles: Optional[Iterable[str]],
+    uploader: CurrentUser,
+    classification: str = "INTERNO",
+) -> list[str]:
     if not roles:
+        if classification == "CONFIDENZIALE" or uploader.ruolo == "manager":
+            return ["admin", "manager"]
         if uploader.ruolo == "admin":
             return ["admin", "manager", "operatore"]
-        if uploader.ruolo == "manager":
-            return ["admin", "manager"]
         return ["admin", uploader.ruolo]
 
     puliti = sorted({r.strip().lower() for r in roles if r and r.strip().lower() in RUOLI_VALIDI})
+    if classification == "CONFIDENZIALE":
+        puliti = [r for r in puliti if r in {"admin", "manager"}]
     if "admin" not in puliti:
         puliti.append("admin")
     return sorted(set(puliti))
@@ -94,7 +107,7 @@ def _normalizza_reparti(departments: Optional[Iterable[str]], uploader: CurrentU
     puliti = [d.strip() for d in departments if d and d.strip()]
     if not puliti:
         return [uploader.reparto or "Generale"]
-    if "*" in puliti:
+    if "*" in puliti or any(d.lower() == "tutti" for d in puliti):
         return ["*"]
     return sorted(set(puliti))
 
@@ -175,21 +188,30 @@ def utente_ha_accesso_documento(
     allowed_roles: list[str],
     allowed_departments: list[str],
 ) -> bool:
-    """Valuta in modo deterministico se CurrentUser può leggere un documento della KB."""
-    ruolo = (user.ruolo or "").strip().lower()
-    reparto = (user.reparto or "").strip()
-
-    if ruolo not in {r.lower() for r in allowed_roles}:
+    """Valuta in modo deterministico se CurrentUser (anche multi-ruolo) può leggere un documento della KB."""
+    roles_norm = {r.strip().lower() for r in allowed_roles if r}
+    if not roles_norm:
         return False
 
-    if ruolo == "admin":
-        return True
+    if getattr(user, "is_admin", False) or (user.ruolo or "").strip().lower() == "admin":
+        return "admin" in roles_norm
 
-    depts = {d.strip() for d in allowed_departments}
-    if "*" in depts:
-        return True
+    depts_norm = {d.strip().lower() for d in allowed_departments if d}
+    wildcard_dept = "*" in depts_norm or "tutti" in depts_norm
 
-    return bool(reparto) and reparto in depts
+    assegnazioni = user.tutte_le_assegnazioni() if hasattr(user, "tutte_le_assegnazioni") else []
+    if not assegnazioni:
+        ruolo = (user.ruolo or "").strip().lower()
+        reparto = (user.reparto or "").strip().lower()
+        return ruolo in roles_norm and (wildcard_dept or (bool(reparto) and reparto in depts_norm))
+
+    for ass in assegnazioni:
+        r = (ass.ruolo or "").strip().lower()
+        d = (ass.reparto or "").strip().lower()
+        if r in roles_norm and (wildcard_dept or (bool(d) and d in depts_norm)):
+            return True
+
+    return False
 
 
 def indicizza_documento_rbac(
@@ -216,9 +238,9 @@ def indicizza_documento_rbac(
             f"Documento '{nome_file}' bloccato dal Semantic Firewall: {check.get('motivo', 'rischio rilevato')}"
         )
 
-    roles_norm = _normalizza_ruoli(allowed_roles, user)
-    depts_norm = _normalizza_reparti(allowed_departments, user)
     class_norm = _normalizza_classificazione(classification)
+    roles_norm = _normalizza_ruoli(allowed_roles, user, classification=class_norm)
+    depts_norm = _normalizza_reparti(allowed_departments, user)
     chunks = chunk_testo(testo)
     if not chunks:
         raise ValueError("Nessun chunk generato dal documento.")
@@ -260,6 +282,19 @@ def indicizza_documento_rbac(
                 (doc_id, idx, chunk_text, emb_json),
             )
         conn.commit()
+
+    # Sincronizza anche la tabella granulare `documenti_acl` se inizializzata
+    try:
+        reparti_acl = [] if "*" in depts_norm else depts_norm
+        imposta_acl_documento(
+            filename=os.path.basename(nome_file),
+            reparti_autorizzati=reparti_acl,
+            ruoli_autorizzati=roles_norm,
+            livello_riservatezza=class_norm,
+            caricato_da=user.username,
+        )
+    except Exception:
+        pass
 
     log_fn(
         "RBAC_RAG",
@@ -304,12 +339,18 @@ def recupera_contesto_rbac(
     embed_fn: Optional[Callable[[str], Optional[list[float]]]] = None,
     log_fn: Callable[..., None] = registra_evento_sicurezza,
 ) -> list[RagChunkResult]:
-    """Applica il filtro RBAC prima del ranking e restituisce solo i chunk autorizzati."""
+    """Applica il filtro RBAC + ACL per singolo documento prima del ranking e restituisce solo i chunk autorizzati."""
     if not query or not query.strip():
         return []
 
     embedder = embed_fn or _default_embed_fn
     query_emb = embedder(query)
+    assegnazioni_user = (
+        [a.model_dump() for a in user.tutte_le_assegnazioni()]
+        if hasattr(user, "tutte_le_assegnazioni")
+        else [{"ruolo": user.ruolo, "reparto": user.reparto}]
+    )
+    is_admin = bool(getattr(user, "is_admin", False) or (user.ruolo or "").strip().lower() == "admin")
 
     with get_connection() as conn:
         conn.row_factory = sqlite3.Row
@@ -326,7 +367,19 @@ def recupera_contesto_rbac(
         for d in docs:
             roles = json.loads(d["allowed_roles_json"] or "[]")
             depts = json.loads(d["allowed_departments_json"] or "[]")
-            if utente_ha_accesso_documento(user, roles, depts):
+            ok_kb = utente_ha_accesso_documento(user, roles, depts)
+
+            # Verifica aggiuntiva su `documenti_acl` se esiste una regola esplicita per il file
+            acl_db = ottieni_acl_documento(os.path.basename(d["nome_file"]))
+            ok_acl = True
+            if acl_db is not None:
+                ok_acl, _ = utente_puo_leggere_documento(
+                    filename=os.path.basename(d["nome_file"]),
+                    assegnazioni=assegnazioni_user,
+                    is_admin=is_admin,
+                )
+
+            if ok_kb and ok_acl:
                 doc_consentiti[int(d["id"])] = d
             else:
                 documenti_filtrati_via += 1
@@ -391,80 +444,83 @@ def recupera_contesto_rag(
     embed_fn: Optional[Callable[[str], Optional[list[float]]]] = None,
     log_fn: Callable[..., None] = registra_evento_sicurezza,
 ) -> list[RagChunkResult]:
-    """Applica il filtro RBAC prima del ranking e restituisce solo i chunk autorizzati."""
-    if not query or not query.strip():
-        return []
+    """Alias retrocompatibile di `recupera_contesto_rbac`."""
+    return recupera_contesto_rbac(
+        query=query,
+        user=user,
+        top_k=top_k,
+        embed_fn=embed_fn,
+        log_fn=log_fn,
+    )
 
-    embedder = embed_fn or _default_embed_fn
-    query_emb = embedder(query)
 
-    with get_connection() as conn:
-        conn.row_factory = sqlite3.Row
-        init_rag_tables(conn)
-        docs = conn.execute(
-            """
-            SELECT id, nome_file, titolo, classification, allowed_roles_json, allowed_departments_json
-            FROM kb_documents
-            """
-        ).fetchall()
+def verifica_accesso_documento_rag(
+    source_path: str,
+    username: str,
+    assegnazioni: list[dict[str, str]],
+    is_admin: bool = False,
+) -> tuple[bool, str]:
+    """
+    Verifica l'ACL granulare del singolo documento prima che i suoi chunk
+    vengano inclusi nel contesto dell'LLM. Registra nel Mini-SIEM eventuali accessi negati.
+    """
+    filename = os.path.basename((source_path or "").strip())
+    if not filename:
+        return False, "Sorgente documento non identificabile."
 
-        doc_consentiti: dict[int, sqlite3.Row] = {}
-        documenti_filtrati_via = 0
-        for d in docs:
-            roles = json.loads(d["allowed_roles_json"] or "[]")
-            depts = json.loads(d["allowed_departments_json"] or "[]")
-            if utente_ha_accesso_documento(user, roles, depts):
-                doc_consentiti[int(d["id"])] = d
-            else:
-                documenti_filtrati_via += 1
-
-        if not doc_consentiti:
-            if documenti_filtrati_via > 0:
-                log_fn(
-                    "RBAC_RAG",
-                    "MEDIO",
-                    "ACCESS_FILTERED",
-                    f"Filtrati {documenti_filtrati_via} documenti non autorizzati per query KB.",
-                    utente_o_mittente=user.username,
-                    contesto=f"ruolo={user.ruolo};reparto={user.reparto}",
-                )
-            return []
-
-        placeholders = ",".join("?" for _ in doc_consentiti)
-        chunk_rows = conn.execute(
-            f"""
-            SELECT id, document_id, chunk_index, content, embedding_json
-            FROM kb_chunks
-            WHERE document_id IN ({placeholders})
-            """,
-            tuple(doc_consentiti.keys()),
-        ).fetchall()
-
-    risultati: list[RagChunkResult] = []
-    for row in chunk_rows:
-        doc = doc_consentiti[int(row["document_id"])]
-        lex = _lexical_score(query, row["content"])
-        score = lex
-        if query_emb and row["embedding_json"]:
-            try:
-                emb_vec = json.loads(row["embedding_json"])
-                vec_sim = max(0.0, _cosine_similarity(query_emb, emb_vec))
-                score = round(0.7 * vec_sim + 0.3 * lex, 4)
-            except Exception:
-                score = lex
-
-        risultati.append(
-            RagChunkResult(
-                chunk_id=int(row["id"]),
-                document_id=int(doc["id"]),
-                nome_file=doc["nome_file"],
-                titolo=doc["titolo"],
-                classification=doc["classification"],
-                chunk_index=int(row["chunk_index"]),
-                score=score,
-                content=row["content"],
-            )
+    consentito, motivo = utente_puo_leggere_documento(
+        filename=filename,
+        assegnazioni=assegnazioni,
+        is_admin=is_admin,
+    )
+    if not consentito:
+        registra_evento_sicurezza(
+            modulo="RAG_ACL",
+            livello_rischio="MEDIO",
+            azione="DOCUMENT_ACL_DENIED",
+            dettaglio=motivo,
+            utente_o_mittente=username or "anonimo",
+            contesto=filename,
         )
+    return consentito, motivo
 
-    risultati.sort(key=lambda item: item.score, reverse=True)
-    return risultati[: max(1, top_k)]
+
+def filtra_chunk_per_acl(
+    chunks: list[dict[str, Any]],
+    username: str,
+    assegnazioni: list[dict[str, str]],
+    is_admin: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Filtra una lista di chunk recuperati dal retriever scartando quelli provenienti
+    da documenti per cui l'utente/agente non possiede i permessi di reparto o ruolo.
+    Supporta sia dict con chiave 'source'/'filename' sia oggetti Document LangChain.
+    """
+    if is_admin:
+        return chunks
+
+    ammessi: list[dict[str, Any]] = []
+    cache_permessi: dict[str, bool] = {}
+
+    for item in chunks:
+        if isinstance(item, dict):
+            meta = item.get("metadata") or {}
+            src = item.get("source") or item.get("filename") or meta.get("source") or ""
+        else:
+            meta = getattr(item, "metadata", {}) or {}
+            src = meta.get("source") or meta.get("filename") or ""
+
+        fname = os.path.basename(str(src).strip())
+        if fname not in cache_permessi:
+            ok, _ = verifica_accesso_documento_rag(
+                source_path=fname,
+                username=username,
+                assegnazioni=assegnazioni,
+                is_admin=is_admin,
+            )
+            cache_permessi[fname] = ok
+
+        if cache_permessi[fname]:
+            ammessi.append(item)
+
+    return ammessi
