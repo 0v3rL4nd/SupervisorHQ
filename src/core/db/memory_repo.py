@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from src.core.db.connection import TZ_ROME, get_connection
@@ -440,3 +440,106 @@ def lista_clienti_crm(limite: int = 100) -> list[dict[str, Any]]:
             return clienti
     except sqlite3.OperationalError:
         return []
+
+def _assicura_tabella_blackboard(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_collaborativi (
+            task_id TEXT PRIMARY KEY,
+            richiedente TEXT NOT NULL,
+            stato TEXT NOT NULL DEFAULT 'IN_CORSO',
+            obiettivo_globale TEXT DEFAULT '',
+            piano_json TEXT NOT NULL DEFAULT '[]',
+            contributi_json TEXT NOT NULL DEFAULT '{}',
+            delegation_chain_json TEXT NOT NULL DEFAULT '[]',
+            iterazioni INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    esistenti = {r[1] for r in conn.execute("PRAGMA table_info(task_collaborativi)").fetchall()}
+    colonne_attese = {
+        "obiettivo_globale": "TEXT DEFAULT ''",
+        "piano_json": "TEXT NOT NULL DEFAULT '[]'",
+        "contributi_json": "TEXT NOT NULL DEFAULT '{}'",
+        "delegation_chain_json": "TEXT NOT NULL DEFAULT '[]'",
+        "iterazioni": "INTEGER NOT NULL DEFAULT 0",
+        "updated_at": "TEXT NOT NULL DEFAULT ''",
+    }
+    for col, ddl in colonne_attese.items():
+        if col not in esistenti:
+            conn.execute(f"ALTER TABLE task_collaborativi ADD COLUMN {col} {ddl}")
+
+
+def salva_stato_blackboard(
+    *,
+    task_id: str,
+    richiedente: str,
+    stato: str,
+    piano: list[dict[str, Any]],
+    contributi: dict[str, Any],
+    delegation_chain: list[str],
+    iterazioni: int = 0,
+    obiettivo_globale: str = "",
+) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_connection() as conn:
+        _assicura_tabella_blackboard(conn)
+        conn.execute(
+            """
+            INSERT INTO task_collaborativi (
+                task_id, richiedente, stato, obiettivo_globale,
+                piano_json, contributi_json, delegation_chain_json, iterazioni, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(task_id) DO UPDATE SET
+                stato = excluded.stato,
+                piano_json = excluded.piano_json,
+                contributi_json = excluded.contributi_json,
+                delegation_chain_json = excluded.delegation_chain_json,
+                iterazioni = excluded.iterazioni,
+                updated_at = excluded.updated_at
+            """,
+            (
+                task_id,
+                richiedente,
+                stato,
+                obiettivo_globale,
+                json.dumps(piano, ensure_ascii=False, default=str),
+                json.dumps(contributi, ensure_ascii=False, default=str),
+                json.dumps(delegation_chain, ensure_ascii=False),
+                int(iterazioni),
+                now_iso,
+            ),
+        )
+        conn.commit()
+
+
+def lista_task_collaborativi(limite: int = 50) -> list[dict[str, Any]]:
+    """Restituisce lo storico delle esecuzioni della BlackboardCollaborativa."""
+    with get_connection() as conn:
+        _assicura_tabella_blackboard(conn)
+        rows = conn.execute(
+            """
+            SELECT task_id, richiedente, stato, obiettivo_globale,
+                   piano_json, contributi_json, delegation_chain_json, iterazioni, updated_at
+            FROM task_collaborativi
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
+            (limite,),
+        ).fetchall()
+        risultati: list[dict[str, Any]] = []
+        for r in rows:
+            risultati.append({
+                "task_id": r["task_id"],
+                "richiedente": r["richiedente"],
+                "stato": r["stato"],
+                "obiettivo_globale": r["obiettivo_globale"] or "",
+                "piano": json.loads(r["piano_json"] or "[]"),
+                "contributi": json.loads(r["contributi_json"] or "{}"),
+                "delegation_chain": json.loads(r["delegation_chain_json"] or "[]"),
+                "iterazioni": int(r["iterazioni"] or 0),
+                "updated_at": r["updated_at"],
+            })
+        return risultati

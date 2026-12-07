@@ -37,9 +37,44 @@ from src.core.security_guard import (
     valida_magic_bytes_upload,
 )
 from src.tools.document_parser import estrai_testo_da_bytes
-
+from src.workflow.blackboard import registra_flusso_su_blackboard
 
 router = APIRouter(prefix="/api/v1/amministrazione", tags=["Verbali HITL & Archivio Documenti"])
+
+_MAPPA_TIPO_AZIONE_AGENTE = {
+    "RIUNIONE": "AGENTE_SEGRETERIA",
+    "EMAIL": "AGENTE_COMMERCIALE",
+    "TICKET": "AGENTE_SUPPORTO",
+    "FATTURA": "AGENTE_CONTABILITA",
+}
+
+
+def _traccia_verbale_su_blackboard(risultato: dict, username: str, fonte: str) -> dict:
+    azioni = risultato.get("azioni") or []
+    passaggi = [
+        {
+            "agente": "AGENTE_OPERATIVO",
+            "obiettivo": f"Analisi verbale ({fonte}): {risultato.get('titolo', 'Riunione')}",
+            "esito": risultato.get("riepilogo") or f"Estratte {len(azioni)} azioni da confermare.",
+            "dati": {"fonte": fonte, "azioni_estratte": len(azioni)},
+        }
+    ]
+    for az in azioni:
+        tipo = str(az.get("tipo") or "").upper()
+        ag_target = az.get("agente_competente") or _MAPPA_TIPO_AZIONE_AGENTE.get(tipo, "AGENTE_OPERATIVO")
+        passaggi.append({
+            "agente": ag_target,
+            "obiettivo": f"Azione {tipo} (in attesa HITL)",
+            "esito": az.get("descrizione", ""),
+            "dati": {"tipo": tipo, "stato": az.get("stato", "DA_CONFERMARE")},
+        })
+
+    return registra_flusso_su_blackboard(
+        canale="VERBALI",
+        richiedente=username,
+        obiettivo=f"Verbale ({fonte}): {risultato.get('titolo', 'Riunione')}",
+        passaggi=passaggi,
+    )
 
 
 # --- VERBALI DI RIUNIONE ---
@@ -113,6 +148,20 @@ def api_approva_azione_verbale(
             )
 
         res = esegui_azione_verbale(azione_id, username=user.username, is_admin=user.is_admin)
+        ag_exec = _MAPPA_TIPO_AZIONE_AGENTE.get(str(azione.get("tipo") or "").upper(), "AGENTE_OPERATIVO")
+        registra_flusso_su_blackboard(
+            canale="VERBALI",
+            richiedente=user.username,
+            obiettivo=f"Commit HITL azione #{azione_id} ({azione['tipo']})",
+            passaggi=[
+                {
+                    "agente": ag_exec,
+                    "obiettivo": azione.get("descrizione", ""),
+                    "esito": str(res.get("esito") or "Eseguita con successo"),
+                    "dati": {"azione_id": azione_id, "tipo": azione["tipo"]},
+                }
+            ],
+        )
         return {"status": "ok", "dati": res}
     except HTTPException:
         raise
@@ -134,6 +183,7 @@ def api_verbale_da_testo(
         raise HTTPException(status_code=400, detail="Il testo del verbale è vuoto.")
     try:
         risultato = elabora_verbale(req.testo.strip(), username=user.username, fonte="TESTO")
+        _traccia_verbale_su_blackboard(risultato, user.username, "TESTO")
         return {"status": "ok", "dati": risultato}
     except Exception as e:
         traceback.print_exc()
@@ -155,7 +205,9 @@ async def api_verbale_da_file(
         testo = await run_in_threadpool(estrai_testo_da_bytes, contenuto, file.filename or "verbale.txt")
         if not testo:
             raise HTTPException(status_code=400, detail="Impossibile estrarre testo dal file caricato.")
-        risultato = await run_in_threadpool(elabora_verbale, testo, user.username, f"FILE:{file.filename}")
+        fonte = f"FILE:{file.filename}"
+        risultato = await run_in_threadpool(elabora_verbale, testo, user.username, fonte)
+        await run_in_threadpool(_traccia_verbale_su_blackboard, risultato, user.username, fonte)
         return {"status": "ok", "dati": risultato}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

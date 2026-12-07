@@ -16,7 +16,51 @@ AGENTI_REGISTRATI = {
     "AGENTE_OPERATIVO",
 }
 
+_ALIAS_AGENTI: dict[str, str] = {
+    "commerciale": "AGENTE_COMMERCIALE",
+    "agente_commerciale": "AGENTE_COMMERCIALE",
+    "supporto": "AGENTE_SUPPORTO",
+    "assistenza tecnica": "AGENTE_SUPPORTO",
+    "ticket_resolution_agent": "AGENTE_SUPPORTO",
+    "agente_supporto": "AGENTE_SUPPORTO",
+    "contabilita": "AGENTE_CONTABILITA",
+    "contabilità": "AGENTE_CONTABILITA",
+    "fatturazione": "AGENTE_CONTABILITA",
+    "amministrazione": "AGENTE_CONTABILITA",
+    "agente_contabilita": "AGENTE_CONTABILITA",
+    "agenda": "AGENTE_SEGRETERIA",
+    "segreteria": "AGENTE_SEGRETERIA",
+    "agente_segreteria": "AGENTE_SEGRETERIA",
+    "sicurezza": "AGENTE_SICUREZZA",
+    "soc": "AGENTE_SICUREZZA",
+    "agente_sicurezza": "AGENTE_SICUREZZA",
+    "compliance": "AGENTE_COMPLIANCE",
+    "gdpr": "AGENTE_COMPLIANCE",
+    "agente_compliance": "AGENTE_COMPLIANCE",
+    "minutes_agent": "AGENTE_OPERATIVO",
+    "operativo": "AGENTE_OPERATIVO",
+    "autonomo": "AGENTE_OPERATIVO",
+    "agente_operativo": "AGENTE_OPERATIVO",
+}
+
 MAX_ITERAZIONI_BLACKBOARD = 4
+
+
+def normalizza_nome_agente(nome: str | None) -> str:
+    """Converte nomi di reparto o agenti legacy nei 7 agenti canonici della Blackboard."""
+    raw = (nome or "").strip()
+    if not raw:
+        return "AGENTE_OPERATIVO"
+    upper = raw.upper()
+    if upper in AGENTI_REGISTRATI:
+        return upper
+    low = raw.lower()
+    if low in _ALIAS_AGENTI:
+        return _ALIAS_AGENTI[low]
+    for chiave, canonico in _ALIAS_AGENTI.items():
+        if chiave in low:
+            return canonico
+    return "AGENTE_OPERATIVO"
 
 
 class BlackboardCollaborativa:
@@ -25,8 +69,16 @@ class BlackboardCollaborativa:
     Traccia piano operativo, contributi parziali, richieste incrociate e delegation_chain.
     """
 
-    def __init__(self, richiedente: str, obiettivo_globale: str, task_id: str | None = None) -> None:
-        self.task_id = task_id or f"TASK-{uuid.uuid4().hex[:10].upper()}"
+    def __init__(
+        self,
+        richiedente: str,
+        obiettivo_globale: str,
+        task_id: str | None = None,
+        canale: str = "CHAT",
+    ) -> None:
+        prefisso = (canale or "TASK").strip().upper()
+        self.canale = prefisso
+        self.task_id = task_id or f"{prefisso}-{uuid.uuid4().hex[:8].upper()}"
         self.richiedente = richiedente
         self.obiettivo_globale = obiettivo_globale
         self.piano: list[dict[str, Any]] = []
@@ -36,15 +88,18 @@ class BlackboardCollaborativa:
         self.iterazioni = 0
 
     def aggiungi_step(self, agente: str, sotto_obiettivo: str) -> None:
-        ag = agente.strip().upper()
-        if ag not in AGENTI_REGISTRATI:
-            raise ValueError(f"Agente non riconosciuto nella Blackboard: {ag}")
-        self.piano.append({"agente": ag, "obiettivo": sotto_obiettivo, "stato": "IN_ATTESA"})
+        ag = normalizza_nome_agente(agente)
+        self.piano.append({
+            "agente": ag,
+            "obiettivo": sotto_obiettivo,
+            "stato": "IN_ATTESA",
+            "canale": self.canale,
+        })
 
     def richiedi_consulto_peer(self, da_agente: str, a_agente: str, quesito: str) -> bool:
         """Permette a un agente di interpellare un collega durante l'elaborazione."""
-        mittente = da_agente.strip().upper()
-        destinatario = a_agente.strip().upper()
+        mittente = normalizza_nome_agente(da_agente)
+        destinatario = normalizza_nome_agente(a_agente)
         if destinatario not in AGENTI_REGISTRATI or mittente == destinatario:
             return False
         if self.iterazioni >= MAX_ITERAZIONI_BLACKBOARD:
@@ -66,7 +121,7 @@ class BlackboardCollaborativa:
         return True
 
     def registra_contributo(self, agente: str, esito: str, dati: dict[str, Any] | None = None) -> None:
-        ag = agente.strip().upper()
+        ag = normalizza_nome_agente(agente)
         self.contributi.setdefault(ag, []).append({
             "iterazione": self.iterazioni,
             "esito": esito,
@@ -82,10 +137,7 @@ class BlackboardCollaborativa:
         """
         Esegue tutti gli step del piano iniziale e risolve iterativamente le consultazioni peer
         finché la coda non è vuota o si raggiunge MAX_ITERAZIONI_BLACKBOARD.
-        `dispatcher_fn(agente, prompt_task, contesto_blackboard)` ritorna:
-        {"risposta": str, "dati": dict, "consulto_peer": {"a_agente": str, "quesito": str} | None}
         """
-        # 1. Esecuzione step iniziali del piano
         for step in self.piano:
             ag = step["agente"]
             res = dispatcher_fn(ag, step["obiettivo"], self.snapshot())
@@ -96,7 +148,6 @@ class BlackboardCollaborativa:
             if peer and peer.get("a_agente") and peer.get("quesito"):
                 self.richiedi_consulto_peer(ag, peer["a_agente"], peer["quesito"])
 
-        # 2. Loop iterativo peer-to-peer
         while self.coda_peer and self.iterazioni < MAX_ITERAZIONI_BLACKBOARD:
             self.iterazioni += 1
             richiesta = self.coda_peer.pop(0)
@@ -126,8 +177,55 @@ class BlackboardCollaborativa:
     def snapshot(self) -> dict[str, Any]:
         return {
             "task_id": self.task_id,
+            "canale": self.canale,
             "obiettivo_globale": self.obiettivo_globale,
             "delegation_chain": list(self.delegation_chain),
             "iterazioni": self.iterazioni,
             "contributi": self.contributi,
         }
+
+
+def registra_flusso_su_blackboard(
+    *,
+    canale: str,
+    richiedente: str,
+    obiettivo: str,
+    passaggi: list[dict[str, Any]],
+    iterazioni_peer: int = 0,
+) -> dict[str, Any]:
+    """
+    Registra nella Blackboard qualsiasi flusso operativo (Ticket AI, Portale Clienti,
+    Inbox Gmail, Verbali HITL, Fatturazione) rendendo uniforme la visibilità delle catene di lavoro.
+    """
+    bb = BlackboardCollaborativa(
+        richiedente=richiedente,
+        obiettivo_globale=obiettivo,
+        canale=canale,
+    )
+    bb.iterazioni = max(0, int(iterazioni_peer))
+
+    for idx, p in enumerate(passaggi):
+        ag = normalizza_nome_agente(p.get("agente"))
+        sub_obj = str(p.get("obiettivo") or obiettivo)
+        esito = str(p.get("esito") or "")
+        dati = p.get("dati") if isinstance(p.get("dati"), dict) else {}
+
+        bb.piano.append({
+            "agente": ag,
+            "obiettivo": sub_obj,
+            "stato": "COMPLETATO",
+            "canale": bb.canale,
+            "step": idx + 1,
+        })
+        bb.registra_contributo(ag, esito, dati)
+
+    salva_stato_blackboard(
+        task_id=bb.task_id,
+        richiedente=bb.richiedente,
+        stato="COMPLETATO",
+        piano=bb.piano,
+        contributi=bb.contributi,
+        delegation_chain=bb.delegation_chain,
+        iterazioni=bb.iterazioni,
+    )
+    return bb.snapshot()

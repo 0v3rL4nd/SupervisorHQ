@@ -1,6 +1,8 @@
 import traceback
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.agents.compliance_agent import esegui_analisi_compliance
+from src.agents.security_agent import esegui_analisi_sicurezza
 from src.agents.ticket_resolution_agent import (
     genera_bozza_risoluzione_ticket,
     rigenera_bozza_risoluzione_ticket,
@@ -14,7 +16,7 @@ from src.api.schemas import (
 )
 from src.core.auth import CurrentUser
 from src.core.capabilities import require_admin, require_department
-from src.core.database import lista_tutti_ticket
+from src.core.database import lista_tutti_ticket, ottieni_contesto_crm_cliente
 from src.tools.email_tools import invia_email
 from src.tools.ticket_tools import (
     aggiorna_stato_ticket,
@@ -22,6 +24,7 @@ from src.tools.ticket_tools import (
     apri_ticket,
     elimina_ticket,
 )
+from src.workflow.blackboard import registra_flusso_su_blackboard
 
 router = APIRouter(prefix="/api/v1/amministrazione/ticket", tags=["Ticket Assistenza Tecnica"])
 
@@ -102,8 +105,68 @@ def api_proponi_risoluzione_ticket(
     if not ticket:
         raise HTTPException(status_code=404, detail=f"Ticket {codice_ticket} non trovato.")
     try:
+        contesto_crm = ottieni_contesto_crm_cliente(ticket.get("email_cliente", ""))
         bozza = genera_bozza_risoluzione_ticket(ticket)
-        return {"status": "ok", "dati": bozza}
+
+        passaggi = [
+            {
+                "agente": "AGENTE_SUPPORTO",
+                "obiettivo": f"Analisi tecnica ticket {codice_ticket} ({ticket.get('email_cliente')})",
+                "esito": bozza.get("diagnosi_tecnica") or bozza.get("risposta_cliente") or "Bozza tecnica generata.",
+                "dati": {
+                    "codice_ticket": codice_ticket,
+                    "priorita": ticket.get("priorita"),
+                    "tier_crm": (contesto_crm.get("profilo") or {}).get("tier_cliente", "STANDARD"),
+                },
+            }
+        ]
+        iterazioni_peer = 0
+        testo_prob = (ticket.get("problema") or "").lower()
+
+        # Consulto peer-to-peer automatico se il ticket tocca sicurezza o compliance/fatturazione
+        if any(k in testo_prob for k in ("sicurezz", "attacc", "token", "access", "blocc", "breach")):
+            parere_sec = esegui_analisi_sicurezza(
+                f"Valuta impatti di sicurezza per ticket {codice_ticket}: {ticket.get('problema')}",
+                {"contributi": {"AGENTE_SUPPORTO": [{"esito": passaggi[0]["esito"]}]}},
+            )
+            passaggi.append({
+                "agente": "AGENTE_SICUREZZA",
+                "obiettivo": f"Consulto peer sicurezza su {codice_ticket}",
+                "esito": parere_sec.get("risposta", ""),
+                "dati": parere_sec.get("dati", {}),
+            })
+            iterazioni_peer += 1
+
+        if any(k in testo_prob for k in ("gdpr", "privacy", "fattur", "rimbors", "contratto", "dati")):
+            parere_comp = esegui_analisi_compliance(
+                f"Verifica vincoli GDPR/contrattuali per ticket {codice_ticket}: {ticket.get('problema')}",
+                {"contributi": {"AGENTE_SUPPORTO": [{"esito": passaggi[0]["esito"]}]}},
+            )
+            passaggi.append({
+                "agente": "AGENTE_COMPLIANCE",
+                "obiettivo": f"Consulto peer compliance su {codice_ticket}",
+                "esito": parere_comp.get("risposta", ""),
+                "dati": parere_comp.get("dati", {}),
+            })
+            iterazioni_peer += 1
+
+        snap = registra_flusso_su_blackboard(
+            canale="TICKET",
+            richiedente=user.username,
+            obiettivo=f"[{codice_ticket}] Risoluzione AI: {(ticket.get('problema') or '')[:120]}",
+            passaggi=passaggi,
+            iterazioni_peer=iterazioni_peer,
+        )
+        if isinstance(bozza, dict):
+            bozza["blackboard_task_id"] = snap["task_id"]
+            bozza["delegation_chain"] = snap["delegation_chain"]
+
+        return {
+            "status": "ok",
+            "dati": bozza,
+            "task_id": snap["task_id"],
+            "delegation_chain": snap["delegation_chain"],
+        }
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Errore analisi ticket: {str(e)}")
@@ -147,9 +210,35 @@ def api_committa_risoluzione_ticket(
                 username=user.username,
             )
         aggiorna_stato_ticket(codice_ticket, req.nuovo_stato.upper())
+
+        passaggi_commit = [
+            {
+                "agente": "AGENTE_SUPPORTO",
+                "obiettivo": f"Chiusura/aggiornamento ticket {codice_ticket} -> {req.nuovo_stato.upper()}",
+                "esito": f"Stato ticket aggiornato a {req.nuovo_stato.upper()} da {user.username}.",
+                "dati": {"codice_ticket": codice_ticket, "nuovo_stato": req.nuovo_stato.upper()},
+            }
+        ]
+        if req.invia_email_cliente and req.risposta_cliente.strip():
+            passaggi_commit.append({
+                "agente": "AGENTE_SEGRETERIA",
+                "obiettivo": f"Invio risposta risolutiva a {ticket['email_cliente']}",
+                "esito": esito_email,
+                "dati": {"destinatario": ticket["email_cliente"]},
+            })
+
+        snap = registra_flusso_su_blackboard(
+            canale="TICKET",
+            richiedente=user.username,
+            obiettivo=f"[{codice_ticket}] Commit risoluzione HITL ({req.nuovo_stato.upper()})",
+            passaggi=passaggi_commit,
+        )
+
         return {
             "status": "ok",
             "messaggio": f"Ticket {codice_ticket} aggiornato a {req.nuovo_stato.upper()}. {esito_email}",
+            "task_id": snap["task_id"],
+            "delegation_chain": snap["delegation_chain"],
         }
     except PermissionError as e:
         raise HTTPException(status_code=400, detail=str(e))
