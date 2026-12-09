@@ -11,13 +11,25 @@ from zoneinfo import ZoneInfo
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 DB_PATH = os.getenv("SUPERVISOR_DB_PATH", os.path.join(BASE_DIR, "supervisorhq.db"))
 _INITIAL_DB_PATH = DB_PATH
+_INITIALIZING_DBS: set[str] = set()
 TZ_ROME = ZoneInfo("Europe/Rome")
+
+
+def _apri_connessione_grezza(db_file: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_file, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    if db_file != ":memory:":
+        conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
 
 
 def get_connection() -> sqlite3.Connection:
     """
     Apre una connessione SQLite con WAL mode, busy_timeout (5s) e foreign_keys attivi,
-    propagando eventuali monkeypatch applicati sulla facade `src.core.database`.
+    propagando eventuali monkeypatch applicati sulla facade `src.core.database` e
+    auto-inizializzando nuovi file SQLite creati via `SUPERVISOR_DB_PATH`.
     """
     db_facade = sys.modules.get("src.core.database")
     if db_facade is not None:
@@ -33,12 +45,21 @@ def get_connection() -> sqlite3.Connection:
     else:
         db_file = os.getenv("SUPERVISOR_DB_PATH") or str(DB_PATH)
 
-    conn = sqlite3.connect(db_file, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    if db_file != ":memory:":
-        conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
-    conn.execute("PRAGMA foreign_keys=ON;")
+    conn = _apri_connessione_grezza(db_file)
+
+    if db_file != ":memory:" and db_file not in _INITIALIZING_DBS:
+        has_dipendenti = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dipendenti'"
+        ).fetchone()
+        if not has_dipendenti:
+            _INITIALIZING_DBS.add(db_file)
+            try:
+                from src.core.db.schema import inizializza_database
+
+                inizializza_database()
+            finally:
+                _INITIALIZING_DBS.discard(db_file)
+
     return conn
 
 

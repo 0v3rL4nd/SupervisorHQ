@@ -10,6 +10,10 @@ from src.core import database as db_mod
 from src.core import rbac_rag as rag_mod
 from src.core import security_guard as sec_mod
 from src.core.auth import CurrentUser
+from src.core.db.catalog_emails import ottieni_tutte_le_soluzioni
+from src.core.db.connection import get_connection, DB_PATH
+from src.core.db.security_repo import lista_tutti_ticket
+from src.core.db.users import ottieni_dipendente
 from src.tools import billing_tools as bill_mod
 from src.tools import calendar_tools as cal_mod
 from src.tools import email_tools as mail_mod

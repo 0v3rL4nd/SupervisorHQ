@@ -266,15 +266,41 @@ async function aggiornaTicket(codice, stato) {
 }
 
 /* --- FATTURE --- */
+export function inizializzaFattureUI() {
+    const filtroEl = document.getElementById('filtro_fatture_direzione');
+    if (filtroEl && !filtroEl.dataset.boundChange) {
+        filtroEl.dataset.boundChange = '1';
+        filtroEl.addEventListener('change', () => {
+            caricaFatture();
+        });
+    }
+}
+
 export async function caricaFatture() {
     const tbody = document.getElementById('tbody_fatture');
+    const filtroEl = document.getElementById('filtro_fatture_direzione');
+    const filtroDir = (filtroEl?.value || 'TUTTE').toUpperCase();
     tbody.innerHTML = '';
+
     try {
-        const res = await apiFetch('/api/v1/amministrazione/fatture', {}, true);
-        adminState.fatture = res.dati || [];
+        const query = filtroDir !== 'TUTTE' ? `?direzione=${encodeURIComponent(filtroDir)}` : '';
+        const res = await apiFetch(`/api/v1/amministrazione/fatture${query}`, {}, true);
+        let lista = res.dati || [];
+
+        if (filtroDir === 'USCITA' || filtroDir === 'ENTRATA') {
+            lista = lista.filter(f => (f.direzione || 'USCITA').toUpperCase() === filtroDir);
+        }
+
+        adminState.fatture = lista;
+
+        if (!lista.length) {
+            tbody.innerHTML = `<tr><td colspan="7" class="table-empty">Nessuna fattura ${filtroDir !== 'TUTTE' ? filtroDir.toLowerCase() : ''} registrata.</td></tr>`;
+            aggiornaKPI();
+            return;
+        }
 
         if (!adminState.fatture.length) {
-            tbody.innerHTML = '<tr><td colspan="4" class="table-empty">Nessuna fattura registrata.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="7" class="table-empty">Nessuna fattura registrata.</td></tr>';
             aggiornaKPI();
             return;
         }
@@ -282,8 +308,22 @@ export async function caricaFatture() {
         adminState.fatture.forEach(f => {
             const tr = document.createElement('tr');
             const pagata = (f.stato || '').toUpperCase() === 'PAGATA';
+            const direzione = (f.direzione || 'USCITA').toUpperCase();
+            const richiedente = f.email_cliente || f.creato_da || '-';
+            const descrizione = f.descrizione || '-';
+
             const td1 = document.createElement('td'); td1.textContent = f.numero_fattura;
+
+            const tdDir = document.createElement('td');
+            const bDir = document.createElement('span');
+            bDir.className = `badge ${direzione === 'ENTRATA' ? 'badge-warn' : 'badge-ok'}`;
+            bDir.textContent = direzione;
+            tdDir.appendChild(bDir);
+
+            const tdReq = document.createElement('td'); tdReq.textContent = richiedente;
+            const tdDesc = document.createElement('td'); tdDesc.textContent = descrizione;
             const td2 = document.createElement('td'); td2.textContent = `€ ${Number(f.importo).toFixed(2)}`;
+
             const td3 = document.createElement('td');
             const b = document.createElement('span');
             b.className = `badge ${pagata ? 'badge-ok' : 'badge-err'}`;
@@ -296,7 +336,7 @@ export async function caricaFatture() {
             if (!pagata && haTool('registra_pagamento')) {
                 const btn = document.createElement('button');
                 btn.className = 'btn btn-success btn-sm';
-                btn.textContent = 'Pagata';
+                btn.textContent = direzione === 'ENTRATA' ? 'Salda' : 'Incassata';
                 btn.onclick = async () => {
                     try {
                         await apiFetch('/api/v1/amministrazione/fatture/paga', {
@@ -321,10 +361,16 @@ export async function caricaFatture() {
                     if (nuovoImp === null) return;
                     const nuovoStato = prompt('Stato (DA_PAGARE / PAGATA):', f.stato);
                     if (nuovoStato === null) return;
+                    const nuovoReq = prompt('Richiedente / Email:', f.email_cliente || f.creato_da || '');
+                    if (nuovoReq === null) return;
                     try {
                         await apiFetch(`/api/v1/amministrazione/fatture/${encodeURIComponent(f.numero_fattura)}`, {
                             method: 'PUT',
-                            body: JSON.stringify({ importo: parseFloat(nuovoImp), stato: nuovoStato.trim().toUpperCase() })
+                            body: JSON.stringify({
+                                importo: parseFloat(nuovoImp),
+                                stato: nuovoStato.trim().toUpperCase(),
+                                email_cliente: nuovoReq.trim() || null,
+                            })
                         }, true);
                         await caricaFatture();
                     } catch (err) {
@@ -357,30 +403,42 @@ export async function caricaFatture() {
                 td4.className = 'text-muted';
             }
 
-            tr.append(td1, td2, td3, td4);
+            tr.append(td1, tdDir, tdReq, tdDesc, td2, td3, td4);
             tbody.appendChild(tr);
         });
 
         aggiornaKPI();
     } catch (e) {
         if (handleAdminError(e)) return;
-        tbody.innerHTML = `<tr><td colspan="4" class="text-err">Errore caricamento fatture: ${e.message}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="text-err">Errore caricamento fatture: ${e.message}</td></tr>`;
     }
 }
 
 export async function creaFattura() {
     const val = parseFloat(document.getElementById('nuova_fattura_importo').value);
+    const direzione = (document.getElementById('nuova_fattura_direzione')?.value || 'USCITA').toUpperCase();
+    const emailCliente = (document.getElementById('nuova_fattura_richiedente')?.value || '').trim() || null;
+    const descrizione = (document.getElementById('nuova_fattura_desc')?.value || '').trim() || null;
+
     if (!val || val <= 0) return alert('Inserisci un importo valido.');
     try {
         await apiFetch('/api/v1/amministrazione/fatture/nuova', {
             method: 'POST',
-            body: JSON.stringify({ importo: val })
+            body: JSON.stringify({
+                importo: val,
+                direzione,
+                email_cliente: emailCliente,
+                descrizione,
+            })
         }, true);
-        document.getElementById('nuova_fattura_importo').value = '';
+        ['nuova_fattura_importo', 'nuova_fattura_richiedente', 'nuova_fattura_desc'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.value = '';
+        });
         await caricaFatture();
     } catch (err) {
         if (handleAdminError(err)) return;
-        alert(`Errore emissione fattura: ${err.message}`);
+        alert(`Errore registrazione fattura: ${err.message}`);
     }
 }
 

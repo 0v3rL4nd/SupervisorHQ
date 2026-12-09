@@ -53,7 +53,7 @@ def login_operatore(req: LoginRequest, request: Request):
 
     dipendente = autentica_dipendente(username_clean, req.password)
     if not dipendente:
-        tentativi, appena_bloccato, sec_blocco = registra_tentativo_login_fallito(
+        tentativi, appena_bloccato, _sec_blocco = registra_tentativo_login_fallito(
             username=username_clean,
             ip_address=ip,
             max_tentativi=5,
@@ -68,20 +68,15 @@ def login_operatore(req: LoginRequest, request: Request):
                 utente_o_mittente=username_clean or "unknown",
                 contesto=f"ip={ip}",
             )
-            raise HTTPException(
-                status_code=423,
-                detail="Troppi tentativi falliti: account bloccato per 15 minuti (HTTP 423).",
-                headers={"Retry-After": str(sec_blocco)},
+        else:
+            registra_evento_sicurezza(
+                modulo="AUTH",
+                livello_rischio="MEDIO",
+                azione="LOGIN_FAILED",
+                dettaglio=f"Credenziali errate per '{username_clean}' (tentativo {tentativi}/5).",
+                utente_o_mittente=username_clean or "unknown",
+                contesto=f"ip={ip}",
             )
-
-        registra_evento_sicurezza(
-            modulo="AUTH",
-            livello_rischio="MEDIO",
-            azione="LOGIN_FAILED",
-            dettaglio=f"Credenziali errate per '{username_clean}' (tentativo {tentativi}/5).",
-            utente_o_mittente=username_clean or "unknown",
-            contesto=f"ip={ip}",
-        )
         raise HTTPException(status_code=401, detail="Credenziali non valide.")
 
     reset_lockout_account(dipendente["username"])

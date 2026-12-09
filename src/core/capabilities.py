@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from typing import Iterable, Optional
 from fastapi import Depends, HTTPException, Request, status
 
@@ -10,10 +11,20 @@ from src.core.security import estrai_payload_token, verifica_admin
 
 def build_current_user(username: str, jti: str = "") -> CurrentUser:
     """Ricostruisce CurrentUser dal DB con tutte le assegnazioni (ruolo, reparto) e jti JWT."""
-    dip = ottieni_dipendente(username) or {}
+    db_facade = sys.modules.get("src.core.database")
+    get_dip_fn = getattr(db_facade, "ottieni_dipendente", ottieni_dipendente) if db_facade else ottieni_dipendente
+    get_ass_fn = (
+        getattr(db_facade, "ottieni_assegnazioni_dipendente", ottieni_assegnazioni_dipendente)
+        if db_facade
+        else ottieni_assegnazioni_dipendente
+    )
+
+    dip = get_dip_fn(username) or {}
     ruolo_primario = normalizza_ruolo(dip.get("ruolo"))
     reparto_primario = str(dip.get("reparto") or "Generale").strip() or "Generale"
-    raw_ass = ottieni_assegnazioni_dipendente(username)
+    raw_ass = get_ass_fn(username)
+    if not raw_ass and dip:
+        raw_ass = [{"ruolo": ruolo_primario, "reparto": reparto_primario}]
     assegnazioni = [
         RoleAssignment(ruolo=normalizza_ruolo(a["ruolo"]), reparto=a["reparto"])
         for a in raw_ass
@@ -25,7 +36,6 @@ def build_current_user(username: str, jti: str = "") -> CurrentUser:
         jti=jti,
         assegnazioni=assegnazioni,
     )
-
 
 def get_current_employee(
     request: Request,

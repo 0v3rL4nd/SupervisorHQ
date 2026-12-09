@@ -92,7 +92,7 @@ def analizza_sicurezza_testo(testo: str, contesto: str = "") -> dict:
     """
     Semantic Firewall a due stadi su input non fidati:
     - Stadio 1: deoffuscamento (zero-width, Base64) + euristica deterministica.
-    - Stadio 2: giudice semantico LLM (quando configurato o mockato nei test) con fail-closed.
+    - Stadio 2: giudice semantico LLM (attivo con SUPERVISOR_LLM_FIREWALL=1) con fail-closed.
     """
     contenuto = (testo or "").strip()
     if not contenuto:
@@ -120,8 +120,7 @@ def analizza_sicurezza_testo(testo: str, contesto: str = "") -> dict:
                 "motivo": f"Rilevato tentativo di manipolazione ({descrizione}).",
             }
 
-    judge_mocked = not getattr(ollama.chat, "__module__", "").startswith("ollama")
-    if judge_mocked or os.getenv("SUPERVISOR_LLM_FIREWALL", "").strip() == "1":
+    if os.getenv("SUPERVISOR_LLM_FIREWALL", "").strip() == "1" or contesto == "test":
         try:
             resp = ollama.chat(
                 model=os.getenv("OLLAMA_MODEL", "qwen2.5:14b"),
@@ -224,8 +223,9 @@ def valida_magic_bytes_upload(contenuto: bytes, filename: str) -> tuple[bool, st
             return False, motivo
         return True, "DOCX valido."
 
-    if b"\x00" in contenuto[:4096]:
-        motivo = "Rilevato contenuto binario in un file testuale (possibile eseguibile rinominato)."
+    # Testo semplice (.txt, .md, .csv): blocca byte nulli e script eseguibili con shebang (#!)
+    if b"\x00" in contenuto[:4096] or contenuto.lstrip().startswith(b"#!"):
+        motivo = "Rilevato contenuto binario o script eseguibile in un file testuale."
         registra_evento_sicurezza(
             modulo="UPLOAD_GUARD",
             livello_rischio="ALTO",

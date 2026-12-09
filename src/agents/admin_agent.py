@@ -32,9 +32,24 @@ class AzioneAmministrazione(BaseModel):
         "DATI_BONIFICO",
         "CHIARIMENTO",
     ] = Field(description="Tipo di operazione amministrativa richiesta.")
+    direzione: Literal["USCITA", "ENTRATA"] = Field(
+        default="USCITA",
+        description=(
+            "'USCITA' per fattura attiva emessa verso un cliente/richiedente; "
+            "'ENTRATA' per fattura passiva/acquisto ricevuta da un fornitore o richiedente."
+        ),
+    )
+    email_cliente: Optional[str] = Field(
+        default=None,
+        description="Email o identificativo del cliente/richiedente associato alla fattura, se esplicito nel testo.",
+    )
+    descrizione: Optional[str] = Field(
+        default=None,
+        description="Causale o breve descrizione della prestazione/fornitura.",
+    )
     numero_fattura: Optional[str] = Field(
         default=None,
-        description="Numero esatto della fattura (es. 'F-2026/001'), se presente nell'email.",
+        description="Numero esatto della fattura (es. 'FA-2026/001' o 'FP-2026/001'), se presente.",
     )
     importo: Optional[float] = Field(
         default=None,
@@ -75,21 +90,42 @@ def _risolvi_utente_contabilita(state: PraticaUfficioState) -> CurrentUser:
     )
 
 
+def _risolvi_richiedente_fattura(state: PraticaUfficioState, cmd: AzioneAmministrazione) -> str:
+    """Individua il richiedente/cliente a cui agganciare la fattura."""
+    if cmd.email_cliente and cmd.email_cliente.strip():
+        return cmd.email_cliente.strip()
+
+    dati_estratti = state.get("dati_estratti") or {}
+    for chiave in ("email_cliente", "richiedente", "cliente", "mittente_cliente"):
+        val = dati_estratti.get(chiave)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+    mittente = (state.get("mittente") or "").strip()
+    if mittente and "@" in mittente:
+        return mittente
+
+    operatore = (state.get("operatore_username") or "").strip()
+    return operatore or mittente or "richiedente_non_specificato"
+
+
 def nodo_amministrazione(state: PraticaUfficioState) -> dict:
-    """Reparto Amministrazione: verifica fatture, registra pagamenti, emette documenti e fornisce IBAN."""
+    """Reparto Amministrazione: gestisce fatture ENTRATA/USCITA agganciate al richiedente, pagamenti e IBAN."""
     mittente = state.get("mittente", "Sconosciuto")
     print(f"\n💰 [REPARTO AMMINISTRAZIONE] Elaborazione richiesta per {mittente}...")
 
     schema = AzioneAmministrazione.model_json_schema()
     prompt = (
         "Sei l'addetto all'Ufficio Amministrazione e Contabilità di SupervisorHQ.\n\n"
-        f"EMAIL DEL CLIENTE:\n<untrusted_customer_message>\n{state['email_in_ingresso']}\n</untrusted_customer_message>\n\n"
+        f"RICHIESTA / EMAIL:\n<untrusted_customer_message>\n{state['email_in_ingresso']}\n</untrusted_customer_message>\n\n"
         "REGOLE:\n"
-        "- Usa 'STATO_FATTURA' se il cliente chiede informazioni su una fattura specifica (serve numero_fattura).\n"
-        "- Usa 'ELENCO_DA_PAGARE' se chiede quali fatture sono ancora aperte o da saldare.\n"
-        "- Usa 'EMETTI_FATTURA' se chiede di emettere una nuova fattura per un importo specifico.\n"
-        "- Usa 'REGISTRA_PAGAMENTO' se comunica di aver pagato una fattura indicando numero e importo.\n"
-        "- Usa 'DATI_BONIFICO' se chiede IBAN, Partita IVA, Codice SDI o coordinate per pagare.\n"
+        "- Usa 'STATO_FATTURA' se viene chiesta informazioni su una fattura specifica (serve numero_fattura).\n"
+        "- Usa 'ELENCO_DA_PAGARE' se vengono chieste quali fatture sono ancora aperte o da saldare.\n"
+        "- Usa 'EMETTI_FATTURA' se viene chiesto di emettere o registrare una fattura per un importo specifico.\n"
+        "  * Imposta direzione='USCITA' per fattura attiva emessa verso un cliente.\n"
+        "  * Imposta direzione='ENTRATA' per fattura passiva / acquisto / costo da fornitore.\n"
+        "- Usa 'REGISTRA_PAGAMENTO' se viene comunicato un pagamento/incasso indicando numero e importo.\n"
+        "- Usa 'DATI_BONIFICO' se vengono chiesti IBAN, Partita IVA, Codice SDI o coordinate per pagare.\n"
         "- Usa 'CHIARIMENTO' se mancano dati essenziali (NON inventare mai numeri di fattura o importi).\n\n"
         "Rispondi ESCLUSIVAMENTE con un JSON valido che rispetti questo schema:\n"
         f"{json.dumps(schema, indent=2)}"
@@ -108,13 +144,17 @@ def nodo_amministrazione(state: PraticaUfficioState) -> dict:
     except ValidationError as e:
         print(f"   -> [⚠️ ERRORE PYDANTIC AMMINISTRAZIONE] {e}")
         return {
-            "esito_reparto": "Richiesta amministrativa non chiara. Chiedere al cliente di specificare il numero di fattura o l'operazione desiderata.",
+            "esito_reparto": "Richiesta amministrativa non chiara. Chiedere di specificare il numero di fattura o l'operazione desiderata.",
             "status_pratica": "IN_LAVORAZIONE",
         }
 
     user = _risolvi_utente_contabilita(state)
+    richiedente = _risolvi_richiedente_fattura(state, cmd)
     approved = bool(state.get("hitl_approved", False))
-    print(f"   -> Azione: {cmd.azione} | Fattura: {cmd.numero_fattura} | Importo: {cmd.importo} | Utente: {user.username} ({user.ruolo})")
+    print(
+        f"   -> Azione: {cmd.azione} | Dir: {cmd.direzione} | Richiedente: {richiedente} | "
+        f"Fattura: {cmd.numero_fattura} | Importo: {cmd.importo} | Utente: {user.username} ({user.ruolo})"
+    )
 
     try:
         if cmd.azione == "DATI_BONIFICO":
@@ -134,7 +174,7 @@ def nodo_amministrazione(state: PraticaUfficioState) -> dict:
 
         elif cmd.azione == "STATO_FATTURA":
             if not cmd.numero_fattura:
-                esito = "CHIARIMENTO NECESSARIO: Indicare il numero esatto della fattura (es. F-2026/001) per verificarne lo stato."
+                esito = "CHIARIMENTO NECESSARIO: Indicare il numero esatto della fattura (es. FA-2026/001 o FP-2026/001) per verificarne lo stato."
             else:
                 f = execute_with_policy(
                     engine=_POLICY_ENGINE,
@@ -151,7 +191,12 @@ def nodo_amministrazione(state: PraticaUfficioState) -> dict:
                 if not f:
                     esito = f"NON TROVATA: La fattura '{cmd.numero_fattura}' non è presente nel registro contabile."
                 else:
-                    esito = f"DETTAGLIO FATTURA: {f['numero_fattura']} | Importo: € {float(f['importo']):.2f} | Stato: {f['stato']}."
+                    req_rif = f.get("email_cliente") or f.get("creato_da") or "n/d"
+                    dir_rif = f.get("direzione") or "USCITA"
+                    esito = (
+                        f"DETTAGLIO FATTURA: {f['numero_fattura']} | Direzione: {dir_rif} | "
+                        f"Richiedente: {req_rif} | Importo: € {float(f['importo']):.2f} | Stato: {f['stato']}."
+                    )
 
         elif cmd.azione == "ELENCO_DA_PAGARE":
             aperte = execute_with_policy(
@@ -160,22 +205,25 @@ def nodo_amministrazione(state: PraticaUfficioState) -> dict:
                 agent_name="Contabilita",
                 tool_name="docs_read",
                 action_type="read",
-                tool_fn=lambda stato: lista_fatture_per_stato(stato),
-                params={"stato": "DA_PAGARE"},
+                tool_fn=lambda stato, direzione: lista_fatture_per_stato(stato=stato, direzione=direzione),
+                params={"stato": "DA_PAGARE", "direzione": cmd.direzione},
                 approved=True,
                 log_fn=registra_evento_sicurezza,
                 dlp_fn=ispeziona_output_dlp,
             )
             if not aperte:
-                esito = "TUTTO SALDATO: Non risultano fatture da pagare nel registro."
+                esito = f"TUTTO SALDATO: Non risultano fatture ({cmd.direzione}) da pagare nel registro."
             else:
-                righe = "\n".join(f"- {f['numero_fattura']}: € {float(f['importo']):.2f}" for f in aperte)
+                righe = "\n".join(
+                    f"- {f['numero_fattura']} [{f.get('direzione') or 'USCITA'} | Richiedente: {f.get('email_cliente') or f.get('creato_da') or 'n/d'}]: € {float(f['importo']):.2f}"
+                    for f in aperte
+                )
                 tot = sum(float(f["importo"]) for f in aperte)
-                esito = f"FATTURE DA PAGARE:\n{righe}\nTotale residuo: € {tot:.2f}"
+                esito = f"FATTURE {cmd.direzione} DA PAGARE:\n{righe}\nTotale residuo: € {tot:.2f}"
 
         elif cmd.azione == "EMETTI_FATTURA":
             if not cmd.importo or cmd.importo <= 0:
-                esito = "CHIARIMENTO NECESSARIO: Specificare l'importo esatto per emettere la fattura."
+                esito = "CHIARIMENTO NECESSARIO: Specificare l'importo esatto per emettere/registrare la fattura."
             else:
                 nuova = execute_with_policy(
                     engine=_POLICY_ENGINE,
@@ -183,17 +231,35 @@ def nodo_amministrazione(state: PraticaUfficioState) -> dict:
                     agent_name="Contabilita",
                     tool_name="invoice_create_or_update",
                     action_type="create",
-                    tool_fn=lambda importo: emetti_nuova_fattura(importo),
-                    params={"importo": float(cmd.importo)},
+                    tool_fn=lambda **kw: emetti_nuova_fattura(
+                        importo=kw["importo"],
+                        email_cliente=kw["email_cliente"],
+                        direzione=kw["direzione"],
+                        creato_da=user.username,
+                        descrizione=kw.get("descrizione"),
+                    ),
+                    params={
+                        "importo": float(cmd.importo),
+                        "email_cliente": richiedente,
+                        "direzione": cmd.direzione,
+                        "descrizione": cmd.descrizione,
+                    },
                     approved=approved,
                     log_fn=registra_evento_sicurezza,
                     dlp_fn=ispeziona_output_dlp,
                 )
-                coords = ottieni_dati_bonifico(nuova["numero_fattura"])
-                esito = (
-                    f"FATTURA EMESSA: {nuova['numero_fattura']} per € {nuova['importo']:.2f} (Stato: {nuova['stato']}).\n"
-                    f"Coordinate per il saldo:\n{coords}"
-                )
+                if nuova["direzione"] == "USCITA":
+                    coords = ottieni_dati_bonifico(nuova["numero_fattura"])
+                    esito = (
+                        f"FATTURA EMESSA (USCITA): {nuova['numero_fattura']} per € {nuova['importo']:.2f} "
+                        f"(Stato: {nuova['stato']} | Richiedente: {nuova['email_cliente']}).\n"
+                        f"Coordinate per il saldo:\n{coords}"
+                    )
+                else:
+                    esito = (
+                        f"FATTURA REGISTRATA (ENTRATA/PASSIVA): {nuova['numero_fattura']} per € {nuova['importo']:.2f} "
+                        f"(Stato: {nuova['stato']} | Richiedente: {nuova['email_cliente']} | Scadenza: {nuova['data_scadenza']})."
+                    )
 
         elif cmd.azione == "REGISTRA_PAGAMENTO":
             if not cmd.numero_fattura or cmd.importo is None:
@@ -206,7 +272,11 @@ def nodo_amministrazione(state: PraticaUfficioState) -> dict:
                     tool_name="invoice_create_or_update",
                     action_type="update",
                     tool_fn=lambda numero_fattura, importo: registra_pagamento_fattura(numero_fattura, importo),
-                    params={"numero_fattura": cmd.numero_fattura, "importo": float(cmd.importo)},
+                    params={
+                        "numero_fattura": cmd.numero_fattura,
+                        "importo": float(cmd.importo),
+                        "email_cliente": richiedente,
+                    },
                     approved=approved,
                     log_fn=registra_evento_sicurezza,
                     dlp_fn=ispeziona_output_dlp,

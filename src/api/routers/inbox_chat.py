@@ -9,6 +9,7 @@ from src.api.schemas import (
     ChatInternaRequest,
     RigeneraEmailInboxRequest,
 )
+from src.core import security_guard as sec_guard
 from src.core.auth import CurrentUser
 from src.core.capabilities import get_current_employee, require_admin, require_department
 from src.core.database import (
@@ -25,7 +26,6 @@ from src.core.database import (
 )
 from src.core.llm_router import genera_risposta_llm, ottieni_stato_router_llm
 from src.core.policy_pep import PolicyDeniedError
-from src.core.security_guard import analizza_sicurezza_testo, ispeziona_output_dlp
 from src.tools.billing_tools import ottieni_tutte_le_fatture
 from src.tools.calendar_tools import ottieni_prossimi_eventi
 from src.tools.email_tools import (
@@ -80,7 +80,7 @@ async def api_esegui_collaborazione(
         raise HTTPException(status_code=400, detail="Inserisci una richiesta valida.")
 
     chk = await run_in_threadpool(
-        analizza_sicurezza_testo,
+        sec_guard.analizza_sicurezza_testo,
         domanda,
         f"collaborazione_multi_agente ({user.username})",
     )
@@ -133,7 +133,10 @@ def api_salva_cliente_crm(
     nota = (req.nota_aggiuntiva or "").strip() or None
     testo_verifica = "\n".join(filter(None, [ragione_sociale, nota]))
     if testo_verifica:
-        chk = analizza_sicurezza_testo(testo_verifica, contesto=f"aggiornamento_crm ({user.username})")
+        chk = sec_guard.analizza_sicurezza_testo(
+            testo_verifica,
+            contesto=f"aggiornamento_crm ({user.username})",
+        )
         if not chk["sicuro"]:
             raise HTTPException(
                 status_code=403,
@@ -212,7 +215,7 @@ def get_posta_in_arrivo(
             else:
                 elaborata = ottieni_email_elaborata(utente, msg_id)
                 if not elaborata:
-                    check_sec = analizza_sicurezza_testo(
+                    check_sec = sec_guard.analizza_sicurezza_testo(
                         f"Oggetto: {email['oggetto']}\n\n{email['testo']}",
                         contesto=f"email in arrivo ({email['mittente']})",
                     )
@@ -426,7 +429,7 @@ def chat_assistente_interno(
         if not domanda:
             raise HTTPException(status_code=400, detail="La domanda non può essere vuota.")
 
-        check_in = analizza_sicurezza_testo(domanda, contesto=f"chat_interna ({utente})")
+        check_in = sec_guard.analizza_sicurezza_testo(domanda, contesto=f"chat_interna ({utente})")
         if not check_in.get("sicuro", False):
             raise HTTPException(
                 status_code=403,
@@ -467,7 +470,7 @@ def chat_assistente_interno(
                 testo_sicuro = "[CONTENUTO OSCURATO DAL SEMANTIC FIREWALL / RIFIUTATO]"
             else:
                 if not stato_ai:
-                    chk = analizza_sicurezza_testo(
+                    chk = sec_guard.analizza_sicurezza_testo(
                         f"Oggetto: {e.get('oggetto', '')}\n\n{e.get('testo', '')}",
                         contesto="email in cache chat",
                     )
@@ -539,7 +542,7 @@ def chat_assistente_interno(
         )
 
         risposta_grezza = risp.content
-        check_out = ispeziona_output_dlp(risposta_grezza, destinatario=utente)
+        check_out = sec_guard.ispeziona_output_dlp(risposta_grezza, destinatario=utente)
         if not check_out["sicuro"]:
             print(f"🛡️ [CHAT DLP - REDATTO] Violazioni per {utente}: {check_out['violazioni']}")
         return {"risposta": check_out["testo_redatto"]}

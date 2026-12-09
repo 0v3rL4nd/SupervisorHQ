@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from src.api.schemas import (
     AggiornaFatturaRequest,
@@ -59,14 +59,22 @@ def api_elimina_soluzione(
 # --- FATTURE ---
 @router.get("/fatture")
 def get_registro_fatture(
+    direzione: str | None = Query(None),
+    richiedente: str | None = Query(None),
     user: CurrentUser = Depends(require_department("Amministrazione", "Contabilità")),
 ):
     try:
-        fatture = ottieni_tutte_le_fatture()
+        dir_filtro = None
+        if direzione and direzione.strip().upper() not in {"TUTTE", "ALL", ""}:
+            dir_filtro = direzione.strip().upper()
+
+        fatture = ottieni_tutte_le_fatture(
+            direzione=dir_filtro,
+            email_richiedente=richiedente.strip() if richiedente else None,
+        )
         return {"status": "ok", "dati": fatture}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Errore SQLite: {str(e)}")
-
 
 @router.post("/fatture/nuova")
 def api_crea_fattura(

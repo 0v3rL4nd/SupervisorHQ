@@ -6,8 +6,9 @@ from src.core.db.connection import get_connection, hash_password
 def inizializza_database() -> None:
     """
     Crea tutte le tabelle applicative (dipendenti, ruoli multipli, soluzioni, email,
-    verbali, azioni HITL, audit log, policy_rules, active_sessions, account_lockouts)
-    e popola il seed iniziale se vuoto.
+    verbali, azioni HITL, fatture, audit log, policy_rules, active_sessions,
+    account_lockouts, ACL documenti, CRM, chat interna/portale, blackboard,
+    telemetria LLM, esecuzioni tool e log sync configurazioni) e popola il seed iniziale.
     """
     with get_connection() as conn:
         cursor = conn.cursor()
@@ -116,7 +117,36 @@ def inizializza_database() -> None:
             if col_name not in colonne_az:
                 cursor.execute(f"ALTER TABLE verbali_azioni ADD COLUMN {col_name} TEXT")
 
-        # 6. Mini-SIEM / Security Audit Log
+        # 6. Registro Fatture Attive (USCITA) e Passive (ENTRATA) agganciate al richiedente
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fatture (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                numero_fattura TEXT UNIQUE NOT NULL,
+                importo REAL NOT NULL,
+                stato TEXT NOT NULL DEFAULT 'DA_PAGARE',
+                direzione TEXT NOT NULL DEFAULT 'USCITA',
+                email_cliente TEXT,
+                creato_da TEXT,
+                descrizione TEXT,
+                data_emissione TEXT,
+                data_scadenza TEXT
+            )
+            """
+        )
+        colonne_fat = {row[1] for row in cursor.execute("PRAGMA table_info(fatture)").fetchall()}
+        for col_name, col_def in (
+            ("direzione", "TEXT NOT NULL DEFAULT 'USCITA'"),
+            ("email_cliente", "TEXT"),
+            ("creato_da", "TEXT"),
+            ("descrizione", "TEXT"),
+            ("data_emissione", "TEXT"),
+            ("data_scadenza", "TEXT"),
+        ):
+            if col_name not in colonne_fat:
+                cursor.execute(f"ALTER TABLE fatture ADD COLUMN {col_name} {col_def}")
+
+        # 7. Mini-SIEM / Security Audit Log
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS security_audit_log (
@@ -132,7 +162,7 @@ def inizializza_database() -> None:
             """
         )
 
-        # 7. Policy Matrix dinamica
+        # 8. Policy Matrix dinamica
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS policy_rules (
@@ -148,7 +178,7 @@ def inizializza_database() -> None:
             """
         )
 
-        # 8. Sessioni JWT attive & Revoca
+        # 9. Sessioni JWT attive & Revoca
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS active_sessions (
@@ -164,7 +194,7 @@ def inizializza_database() -> None:
             """
         )
 
-        # 9. Account Lockout brute-force
+        # 10. Account Lockout brute-force
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS account_lockouts (
@@ -177,7 +207,7 @@ def inizializza_database() -> None:
             """
         )
 
-        # 10. ACL granulare per singolo documento RAG
+        # 11. ACL granulare per singolo documento RAG
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS documenti_acl
@@ -192,7 +222,7 @@ def inizializza_database() -> None:
             """
         )
 
-        # 11. Profilo CRM unificato per cliente
+        # 12. Profilo CRM unificato per cliente
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS clienti_crm
@@ -206,7 +236,7 @@ def inizializza_database() -> None:
             """
         )
 
-        # 12. Memoria conversazionale persistente (Chat Interna & Checkpoint sessioni)
+        # 13. Memoria conversazionale persistente (Chat Interna & Checkpoint sessioni)
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS chat_interna_messaggi
@@ -223,7 +253,24 @@ def inizializza_database() -> None:
             """
         )
 
-        # 13. Stato persistente dei task collaborativi multi-agente (Blackboard)
+        # 14. Memoria conversazionale persistente Chat Portale Clienti
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS portal_chat_messaggi
+            (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email_cliente TEXT NOT NULL,
+                session_id TEXT NOT NULL DEFAULT 'default',
+                ruolo_msg TEXT NOT NULL,
+                contenuto TEXT NOT NULL,
+                allegato_nome TEXT,
+                azione_proposta_json TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+
+        # 15. Stato persistente dei task collaborativi multi-agente (Blackboard)
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS task_collaborativi
@@ -231,11 +278,69 @@ def inizializza_database() -> None:
                 task_id TEXT PRIMARY KEY,
                 richiedente TEXT NOT NULL,
                 stato TEXT NOT NULL DEFAULT 'IN_CORSO',
-                piano_json TEXT NOT NULL,
-                contributi_json TEXT NOT NULL,
-                delegation_chain_json TEXT NOT NULL,
+                obiettivo_globale TEXT DEFAULT '',
+                piano_json TEXT NOT NULL DEFAULT '[]',
+                contributi_json TEXT NOT NULL DEFAULT '{}',
+                delegation_chain_json TEXT NOT NULL DEFAULT '[]',
                 iterazioni INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
+            )
+            """
+        )
+
+        # 16. Telemetria LLM Router & Load Balancing
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS llm_telemetry_log
+            (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                caller TEXT NOT NULL,
+                username TEXT,
+                complexity TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                endpoint TEXT,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                fallback_used INTEGER NOT NULL DEFAULT 0,
+                success INTEGER NOT NULL DEFAULT 1,
+                error_detail TEXT
+            )
+            """
+        )
+
+        # 17. Log esecuzioni Tool & Decisioni PEP/HITL
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tool_executions_log
+            (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                username TEXT NOT NULL,
+                role TEXT,
+                department TEXT,
+                agent_name TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                autonomy_level TEXT NOT NULL,
+                risk_score TEXT NOT NULL,
+                approved INTEGER NOT NULL DEFAULT 0,
+                outcome TEXT NOT NULL,
+                detail TEXT
+            )
+            """
+        )
+
+        # 18. Log sincronizzazioni Config-as-Code (Catalogo, Policy, Utenti)
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS config_sync_log
+            (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                source_file TEXT NOT NULL,
+                applied_by TEXT NOT NULL,
+                summary_json TEXT NOT NULL
             )
             """
         )

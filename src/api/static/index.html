@@ -356,9 +356,22 @@
             <div id="tab_fatture" class="card admin-panel hidden" data-module="fatture">
                 <div class="card-header">
                     <h2>Registro Contabile</h2>
-                    <div class="toolbar-inline" data-tool="emetti_fattura">
-                        <input type="number" id="nuova_fattura_importo" placeholder="Importo €" class="input-compact">
-                        <button id="btn_crea_fattura" class="btn btn-primary btn-sm" type="button">+ Emetti</button>
+                    <div class="toolbar-inline">
+                        <select id="filtro_fatture_direzione" class="input-compact">
+                            <option value="TUTTE">Tutte (Entrata + Uscita)</option>
+                            <option value="USCITA">Uscita (Attive / Clienti)</option>
+                            <option value="ENTRATA">Entrata (Passive / Fornitori)</option>
+                        </select>
+                        <div class="toolbar-inline" data-tool="emetti_fattura">
+                            <select id="nuova_fattura_direzione" class="input-compact">
+                                <option value="USCITA">Uscita (Attiva)</option>
+                                <option value="ENTRATA">Entrata (Passiva)</option>
+                            </select>
+                            <input type="text" id="nuova_fattura_richiedente" placeholder="Richiedente / Email" class="input-compact">
+                            <input type="text" id="nuova_fattura_desc" placeholder="Descrizione / Causale" class="input-compact">
+                            <input type="number" id="nuova_fattura_importo" step="0.01" placeholder="Importo €" class="input-compact">
+                            <button id="btn_crea_fattura" class="btn btn-primary btn-sm" type="button">+ Registra</button>
+                        </div>
                     </div>
                 </div>
                 <div class="table-wrap">
@@ -366,6 +379,9 @@
                         <thead>
                             <tr>
                                 <th>Numero</th>
+                                <th>Direzione</th>
+                                <th>Richiedente</th>
+                                <th>Descrizione</th>
                                 <th>Importo</th>
                                 <th>Stato</th>
                                 <th>Azioni</th>

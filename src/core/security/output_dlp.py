@@ -12,6 +12,14 @@ _DLP_RULES: list[tuple[str, re.Pattern[str], str]] = [
         "[TOKEN_JWT_REDATTO]",
     ),
     (
+        "ENV_SECRET_ASSIGNMENT",
+        re.compile(
+            r"\b([A-Z0-9_]*(?:SECRET|PASSWORD|PASSWD|TOKEN|API_KEY|PRIVATE_KEY)[A-Z0-9_]*)\s*=\s*([^\s\"'`;,]{6,})",
+            re.IGNORECASE,
+        ),
+        r"\1=[SEGRETO_ENV_REDATTO]",
+    ),
+    (
         "Chiave API / Segreto",
         re.compile(r"\b(sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|chiave_super_segreta_supervisorhq_2026)\b"),
         "[SEGRETO_REDATTO]",

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Literal, Optional
 
 from src.core.auth import CurrentUser
-from src.core.database import registra_evento_sicurezza
+from src.core.database import aggiorna_profilo_crm, registra_evento_sicurezza
 from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
 from src.core.policy_pep import execute_with_policy
 from src.core.security_guard import ispeziona_output_dlp
+
+DirezioneFattura = Literal["ENTRATA", "USCITA"]
 
 DB_FATTURE_PATH = Path(__file__).resolve().parents[2] / "fatture.db"
 _BILLING_POLICY = PolicyEngine()
@@ -22,10 +25,50 @@ DATI_AZIENDALI = {
 }
 
 
-def _connetti_db():
-    conn = sqlite3.connect(DB_FATTURE_PATH)
+def _normalizza_direzione(direzione: str | None) -> DirezioneFattura:
+    val = (direzione or "USCITA").strip().upper()
+    if val in {"ENTRATA", "PASSIVA", "ACQUISTO", "FORNITORE", "IN"}:
+        return "ENTRATA"
+    return "USCITA"
+
+
+def _connetti_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_FATTURE_PATH, timeout=5.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000;")
+    _assicura_tabella_fatture(conn)
     return conn
+
+
+def _assicura_tabella_fatture(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS fatture (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            numero_fattura TEXT UNIQUE NOT NULL,
+            importo REAL NOT NULL,
+            stato TEXT NOT NULL DEFAULT 'DA_PAGARE',
+            direzione TEXT NOT NULL DEFAULT 'USCITA',
+            email_cliente TEXT,
+            creato_da TEXT,
+            descrizione TEXT,
+            data_emissione TEXT,
+            data_scadenza TEXT
+        )
+        """
+    )
+    colonne = {r[1] for r in conn.execute("PRAGMA table_info(fatture)").fetchall()}
+    for col_name, col_def in (
+        ("direzione", "TEXT NOT NULL DEFAULT 'USCITA'"),
+        ("email_cliente", "TEXT"),
+        ("creato_da", "TEXT"),
+        ("descrizione", "TEXT"),
+        ("data_emissione", "TEXT"),
+        ("data_scadenza", "TEXT"),
+    ):
+        if col_name not in colonne:
+            conn.execute(f"ALTER TABLE fatture ADD COLUMN {col_name} {col_def}")
+    conn.commit()
 
 
 def ottieni_dati_bonifico(numero_fattura: str | None = None) -> str:
@@ -45,55 +88,152 @@ def cerca_fattura(numero_fattura: str) -> dict | None:
     conn = _connetti_db()
     try:
         row = conn.execute(
-            "SELECT numero_fattura, importo, stato FROM fatture WHERE LOWER(numero_fattura) = LOWER(?)",
-            (numero_fattura.strip(),)
+            """
+            SELECT numero_fattura, importo, stato, direzione, email_cliente,
+                   creato_da, descrizione, data_emissione, data_scadenza
+            FROM fatture
+            WHERE LOWER(numero_fattura) = LOWER(?)
+            """,
+            (numero_fattura.strip(),),
         ).fetchone()
         return dict(row) if row else None
     finally:
         conn.close()
 
 
-def lista_fatture_per_stato(stato: str | None = None) -> list[dict]:
-    """Restituisce tutte le fatture o solo quelle con un determinato stato (PAGATA / DA_PAGARE)."""
+def lista_fatture_per_stato(
+    stato: str | None = None,
+    direzione: str | None = None,
+    email_richiedente: str | None = None,
+) -> list[dict]:
+    """
+    Restituisce le fatture filtrabili per stato (`PAGATA`/`DA_PAGARE`),
+    direzione (`ENTRATA`/`USCITA`) e/o email/richiedente (`email_cliente` o `creato_da`).
+    """
     conn = _connetti_db()
     try:
+        condizioni: list[str] = []
+        parametri: list[object] = []
+
         if stato:
-            rows = conn.execute(
-                "SELECT numero_fattura, importo, stato FROM fatture WHERE UPPER(stato) = UPPER(?) ORDER BY numero_fattura DESC",
-                (stato.strip(),)
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT numero_fattura, importo, stato FROM fatture ORDER BY numero_fattura DESC"
-            ).fetchall()
+            condizioni.append("UPPER(stato) = UPPER(?)")
+            parametri.append(stato.strip())
+
+        if direzione:
+            condizioni.append("UPPER(COALESCE(direzione, 'USCITA')) = UPPER(?)")
+            parametri.append(_normalizza_direzione(direzione))
+
+        if email_richiedente:
+            req_clean = email_richiedente.strip().lower()
+            condizioni.append("(LOWER(COALESCE(email_cliente, '')) = ? OR LOWER(COALESCE(creato_da, '')) = ?)")
+            parametri.extend([req_clean, req_clean])
+
+        where_sql = f"WHERE {' AND '.join(condizioni)}" if condizioni else ""
+        rows = conn.execute(
+            f"""
+            SELECT numero_fattura, importo, stato,
+                   COALESCE(direzione, 'USCITA') AS direzione,
+                   email_cliente, creato_da, descrizione, data_emissione, data_scadenza
+            FROM fatture
+            {where_sql}
+            ORDER BY numero_fattura DESC
+            """,
+            parametri,
+        ).fetchall()
         return [dict(r) for r in rows]
     finally:
         conn.close()
 
 
-def emetti_nuova_fattura(importo: float) -> dict:
-    """Emette una nuova fattura con numerazione progressiva F-ANNO/NNN in stato DA_PAGARE."""
-    importo = round(float(importo), 2)
-    if importo <= 0:
+def emetti_nuova_fattura(
+    importo: float,
+    email_cliente: str | None = None,
+    direzione: str = "USCITA",
+    creato_da: str | None = None,
+    descrizione: str | None = None,
+    numero_fattura: str | None = None,
+) -> dict:
+    """
+    Registra una nuova fattura `USCITA` (attiva verso cliente, prefisso FA-) o
+    `ENTRATA` (passiva da fornitore, prefisso FP-) agganciata al richiedente.
+    """
+    importo_val = round(float(importo), 2)
+    if importo_val <= 0:
         raise ValueError("L'importo della fattura deve essere maggiore di zero.")
 
-    anno = datetime.now().year
+    dir_norm = _normalizza_direzione(direzione)
+    richiedente_clean = (email_cliente or creato_da or "").strip() or None
+    autore_clean = (creato_da or email_cliente or "sistema").strip()
+    desc_clean = (descrizione or "").strip() or (
+        "Fattura attiva emessa verso cliente" if dir_norm == "USCITA" else "Fattura passiva ricevuta da fornitore"
+    )
+
+    oggi = datetime.now()
+    data_emissione = oggi.strftime("%Y-%m-%d")
+    data_scadenza = (oggi + timedelta(days=30)).strftime("%Y-%m-%d")
+    anno = oggi.year
+    prefisso = "FA" if dir_norm == "USCITA" else "FP"
+
     conn = _connetti_db()
     try:
-        count = conn.execute("SELECT COUNT(*) FROM fatture").fetchone()[0]
-        numero = f"F-{anno}/{count + 1:03d}"
+        if numero_fattura and numero_fattura.strip():
+            numero = numero_fattura.strip()
+        else:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM fatture WHERE UPPER(COALESCE(direzione, 'USCITA')) = ?",
+                (dir_norm,),
+            ).fetchone()[0]
+            numero = f"{prefisso}-{anno}/{count + 1:03d}"
+            while conn.execute("SELECT 1 FROM fatture WHERE numero_fattura = ?", (numero,)).fetchone():
+                count += 1
+                numero = f"{prefisso}-{anno}/{count + 1:03d}"
+
         conn.execute(
-            "INSERT INTO fatture (numero_fattura, importo, stato) VALUES (?, ?, ?)",
-            (numero, importo, "DA_PAGARE")
+            """
+            INSERT INTO fatture
+                (numero_fattura, importo, stato, direzione, email_cliente, creato_da,
+                 descrizione, data_emissione, data_scadenza)
+            VALUES (?, ?, 'DA_PAGARE', ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                numero,
+                importo_val,
+                dir_norm,
+                richiedente_clean,
+                autore_clean,
+                desc_clean,
+                data_emissione,
+                data_scadenza,
+            ),
         )
         conn.commit()
-        return {"numero_fattura": numero, "importo": importo, "stato": "DA_PAGARE"}
     finally:
         conn.close()
 
+    if richiedente_clean and "@" in richiedente_clean and dir_norm == "USCITA":
+        try:
+            aggiorna_profilo_crm(
+                email_cliente=richiedente_clean,
+                nota_aggiuntiva=f"Emessa fattura {numero} (€ {importo_val:.2f}) - {desc_clean}",
+            )
+        except Exception:
+            pass
+
+    return {
+        "numero_fattura": numero,
+        "importo": importo_val,
+        "stato": "DA_PAGARE",
+        "direzione": dir_norm,
+        "email_cliente": richiedente_clean,
+        "creato_da": autore_clean,
+        "descrizione": desc_clean,
+        "data_emissione": data_emissione,
+        "data_scadenza": data_scadenza,
+    }
+
 
 def registra_pagamento_fattura(numero_fattura: str, importo_pagato: float) -> str:
-    """Verifica l'importo e registra il saldo della fattura su SQLite."""
+    """Verifica l'importo e registra il saldo (incasso per USCITA / pagamento per ENTRATA)."""
     fattura = cerca_fattura(numero_fattura)
     if not fattura:
         return f"NON_TROVATA: Nessuna fattura trovata con numero '{numero_fattura}'."
@@ -103,11 +243,12 @@ def registra_pagamento_fattura(numero_fattura: str, importo_pagato: float) -> st
 
     importo_atteso = round(float(fattura["importo"]), 2)
     importo_versato = round(float(importo_pagato), 2)
+    dir_norm = _normalizza_direzione(fattura.get("direzione"))
 
     if importo_versato < importo_atteso:
         differenza = round(importo_atteso - importo_versato, 2)
         return (
-            f"IMPORTO_INSUFFICIENTE: La fattura {fattura['numero_fattura']} ha un importo di € {importo_atteso:.2f}, "
+            f"IMPORTO_INSUFFICIENTE: La fattura {fattura['numero_fattura']} ({dir_norm}) ha un importo di € {importo_atteso:.2f}, "
             f"ma risultano versati € {importo_versato:.2f} (mancano € {differenza:.2f})."
         )
 
@@ -115,45 +256,70 @@ def registra_pagamento_fattura(numero_fattura: str, importo_pagato: float) -> st
     try:
         conn.execute(
             "UPDATE fatture SET stato = 'PAGATA' WHERE LOWER(numero_fattura) = LOWER(?)",
-            (fattura["numero_fattura"],)
+            (fattura["numero_fattura"],),
         )
         conn.commit()
-        return f"SALDATA: Pagamento di € {importo_versato:.2f} registrato. La fattura {fattura['numero_fattura']} è ora PAGATA."
+        verbo = "Incasso" if dir_norm == "USCITA" else "Pagamento passivo"
+        return (
+            f"SALDATA: {verbo} di € {importo_versato:.2f} registrato per {fattura['email_cliente'] or 'richiedente n/d'}. "
+            f"La fattura {fattura['numero_fattura']} ({dir_norm}) è ora PAGATA."
+        )
     finally:
         conn.close()
 
 
 # ==========================================
-# COMPATIBILITÀ PER server.py (DASHBOARD)
+# COMPATIBILITÀ PER ROUTER & DASHBOARD
 # ==========================================
-def ottieni_tutte_le_fatture() -> list[dict]:
-    """Alias usato da server.py per la dashboard e la chat interna."""
-    return lista_fatture_per_stato(None)
+def ottieni_tutte_le_fatture(
+    direzione: str | None = None,
+    email_richiedente: str | None = None,
+) -> list[dict]:
+    """Restituisce le fatture con filtri opzionali su direzione (`ENTRATA`/`USCITA`) e richiedente."""
+    return lista_fatture_per_stato(stato=None, direzione=direzione, email_richiedente=email_richiedente)
 
 
-def crea_nuova_fattura(importo: float) -> str:
-    """Wrapper usato da server.py: restituisce solo il numero fattura."""
-    nuova = emetti_nuova_fattura(importo)
+def crea_nuova_fattura(
+    importo: float,
+    email_cliente: str | None = None,
+    direzione: str = "USCITA",
+    creato_da: str | None = None,
+    descrizione: str | None = None,
+) -> str:
+    """Wrapper usato dai router: restituisce il numero fattura generato."""
+    nuova = emetti_nuova_fattura(
+        importo=importo,
+        email_cliente=email_cliente,
+        direzione=direzione,
+        creato_da=creato_da,
+        descrizione=descrizione,
+    )
     return nuova["numero_fattura"]
 
 
 def gestisci_pagamento(numero_fattura: str, importo_pagato: str | float) -> str:
-    """Wrapper usato da server.py: converte l'importo da stringa (es. '500,00') a float."""
+    """Wrapper usato dai router: converte l'importo da stringa (es. '500,00') a float."""
     valore_pulito = str(importo_pagato).replace("€", "").replace(" ", "").replace(",", ".")
     return registra_pagamento_fattura(numero_fattura, float(valore_pulito))
 
 
-def aggiorna_fattura(numero_fattura: str, importo: float | None = None, stato: str | None = None) -> bool:
-    """Aggiorna importo e/o stato (PAGATA / DA_PAGARE) di una fattura esistente."""
-    campi = []
-    valori = []
+def aggiorna_fattura(
+    numero_fattura: str,
+    importo: float | None = None,
+    stato: str | None = None,
+    direzione: str | None = None,
+    email_cliente: str | None = None,
+) -> bool:
+    """Aggiorna importo, stato, direzione e/o richiedente di una fattura esistente."""
+    campi: list[str] = []
+    valori: list[object] = []
 
     if importo is not None:
-        importo = round(float(importo), 2)
-        if importo <= 0:
+        importo_val = round(float(importo), 2)
+        if importo_val <= 0:
             raise ValueError("L'importo deve essere maggiore di zero.")
         campi.append("importo = ?")
-        valori.append(importo)
+        valori.append(importo_val)
 
     if stato is not None:
         stato_norm = stato.strip().upper()
@@ -161,6 +327,14 @@ def aggiorna_fattura(numero_fattura: str, importo: float | None = None, stato: s
             raise ValueError("Stato non valido. Usa 'PAGATA' o 'DA_PAGARE'.")
         campi.append("stato = ?")
         valori.append(stato_norm)
+
+    if direzione is not None:
+        campi.append("direzione = ?")
+        valori.append(_normalizza_direzione(direzione))
+
+    if email_cliente is not None:
+        campi.append("email_cliente = ?")
+        valori.append(email_cliente.strip() or None)
 
     if not campi:
         return False
@@ -170,7 +344,7 @@ def aggiorna_fattura(numero_fattura: str, importo: float | None = None, stato: s
     try:
         cur = conn.execute(
             f"UPDATE fatture SET {', '.join(campi)} WHERE LOWER(numero_fattura) = LOWER(?)",
-            valori
+            valori,
         )
         conn.commit()
         return cur.rowcount > 0
@@ -184,7 +358,7 @@ def elimina_fattura(numero_fattura: str) -> bool:
     try:
         cur = conn.execute(
             "DELETE FROM fatture WHERE LOWER(numero_fattura) = LOWER(?)",
-            (numero_fattura.strip(),)
+            (numero_fattura.strip(),),
         )
         conn.commit()
         return cur.rowcount > 0
@@ -252,15 +426,31 @@ def emetti_nuova_fattura_protetta(
     *,
     user: CurrentUser,
     agent_name: str = "Contabilita",
+    email_cliente: str | None = None,
+    direzione: str = "USCITA",
+    descrizione: str | None = None,
     approved: bool = False,
 ) -> dict:
+    richiedente = (email_cliente or user.username).strip()
+    dir_norm = _normalizza_direzione(direzione)
     return _esegui_billing_protetto(
         user=user,
         agent_name=agent_name,
         tool_name="invoice_create_or_update",
         action_type="create",
-        tool_fn=lambda **kw: emetti_nuova_fattura(kw["importo"]),
-        params={"importo": importo},
+        tool_fn=lambda **kw: emetti_nuova_fattura(
+            importo=kw["importo"],
+            email_cliente=kw["email_cliente"],
+            direzione=kw["direzione"],
+            creato_da=user.username,
+            descrizione=kw.get("descrizione"),
+        ),
+        params={
+            "importo": importo,
+            "email_cliente": richiedente,
+            "direzione": dir_norm,
+            "descrizione": descrizione,
+        },
         approved=approved,
     )
 
