@@ -3,20 +3,18 @@ from __future__ import annotations
 import json
 from typing import Literal, Optional
 
-import ollama
 from pydantic import BaseModel, Field, ValidationError
 
 from src.core.auth import CurrentUser
 from src.core.database import ottieni_dipendente, registra_evento_sicurezza
+from src.core.llm_router import genera_risposta_llm
 from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
 from src.core.policy_pep import ApprovalRequiredError, PolicyDeniedError, execute_with_policy
 from src.core.security_guard import ispeziona_output_dlp
 from src.core.state import PraticaUfficioState
-from src.tools.rag_tools import cerca_soluzione
+from src.tools.kb_tools import tool_kb_search_rbac
 from src.tools.ticket_tools import apri_ticket, cerca_ticket, lista_ticket_cliente
 
-MODELLO_LLM = "qwen2.5:14b"
-OPZIONI_LLM = {"num_ctx": 8192, "temperature": 0.1}
 _POLICY_ENGINE_SUPPORTO = PolicyEngine()
 
 
@@ -70,8 +68,8 @@ def _risolvi_utente_supporto(state: PraticaUfficioState) -> CurrentUser:
     )
 
 
-def _rispondi_da_manuale(domanda: str, estratti_rag: str) -> tuple[bool, str]:
-    """Chiede a Qwen di rispondere SOLO usando il manuale. Restituisce (trovato, testo)."""
+def _rispondi_da_manuale(domanda: str, estratti_rag: str, username: str = "sistema") -> tuple[bool, str]:
+    """Chiede all'LLM di rispondere SOLO usando il manuale. Restituisce (trovato, testo)."""
     prompt = (
         "Sei un tecnico di supporto di SupervisorHQ.\n"
         "Rispondi alla domanda del cliente basandoti ESCLUSIVAMENTE sugli estratti dentro <untrusted_manual_excerpts>.\n"
@@ -80,19 +78,21 @@ def _rispondi_da_manuale(domanda: str, estratti_rag: str) -> tuple[bool, str]:
         f"<untrusted_manual_excerpts>\n{estratti_rag}\n</untrusted_manual_excerpts>\n\n"
         f"DOMANDA CLIENTE:\n{domanda}"
     )
-    risp = ollama.chat(
-        model=MODELLO_LLM,
-        messages=[{"role": "user", "content": prompt}],
-        options=OPZIONI_LLM,
+    risp = genera_risposta_llm(
+        prompt=prompt,
+        complexity="medium",
+        json_mode=False,
+        caller="agente_supporto_rag",
+        username=username,
     )
-    testo = risp["message"]["content"].strip()
+    testo = risp.content
     if "NON_PRESENTE" in testo.upper():
         return False, ""
     return True, testo
 
 
 def nodo_assistenza(state: PraticaUfficioState) -> dict:
-    """Reparto Assistenza Tecnica: risolve via RAG dal manuale o apre/verifica ticket su SQLite."""
+    """Reparto Assistenza Tecnica: risolve via RBAC-RAG dal manuale o apre/verifica ticket su SQLite."""
     mittente = state.get("mittente", "sconosciuto@email.com")
     print(f"\n🛠️ [REPARTO ASSISTENZA] Elaborazione richiesta per {mittente}...")
 
@@ -111,15 +111,16 @@ def nodo_assistenza(state: PraticaUfficioState) -> dict:
         f"{json.dumps(schema, indent=2)}"
     )
 
-    risp = ollama.chat(
-        model=MODELLO_LLM,
-        messages=[{"role": "user", "content": prompt}],
-        format="json",
-        options=OPZIONI_LLM,
+    risp = genera_risposta_llm(
+        prompt=prompt,
+        complexity="low",
+        json_mode=True,
+        caller="agente_supporto_intent",
+        username=mittente,
     )
 
     try:
-        cmd = AzioneAssistenza.model_validate_json(risp["message"]["content"].strip())
+        cmd = AzioneAssistenza.model_validate_json(risp.content)
     except ValidationError as e:
         print(f"   -> [⚠️ ERRORE PYDANTIC ASSISTENZA] {e}")
         return {
@@ -222,20 +223,21 @@ def nodo_assistenza(state: PraticaUfficioState) -> dict:
 
         elif cmd.azione == "RISOLVI_RAG":
             query = cmd.query_manuale or state["email_in_ingresso"]
-            estratti = execute_with_policy(
-                engine=_POLICY_ENGINE_SUPPORTO,
+            ricerca = tool_kb_search_rbac(
+                query=query,
                 user=user,
                 agent_name="Supporto",
-                tool_name="docs_read",
-                action_type="read",
-                tool_fn=lambda q: cerca_soluzione(q),
-                params={"q": query},
-                delegation_chain=["Supervisor", "Supporto"],
-                approved=True,
-                log_fn=registra_evento_sicurezza,
-                dlp_fn=ispeziona_output_dlp,
+                top_k=3,
+                engine=_POLICY_ENGINE_SUPPORTO,
             )
-            trovato, soluzione = _rispondi_da_manuale(query, str(estratti))
+            if not ricerca.chunks:
+                trovato, soluzione = False, ""
+            else:
+                trovato, soluzione = _rispondi_da_manuale(
+                    query,
+                    ricerca.formatted_context,
+                    username=mittente,
+                )
 
             if trovato:
                 esito = f"SOLUZIONE DAL MANUALE TECNICO:\n{soluzione}"

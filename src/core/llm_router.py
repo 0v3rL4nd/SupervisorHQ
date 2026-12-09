@@ -339,3 +339,67 @@ def ottieni_stato_router_llm() -> dict[str, Any]:
         "openai_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
         "tiers": tiers,
     }
+
+def genera_embedding_llm(text: str, model: Optional[str] = None) -> Optional[list[float]]:
+    """
+    Genera il vettore di embedding usando il provider configurato (`LLM_EMBED_PROVIDER`)
+    con fallback su Ollama (`nomic-embed-text`) e degradazione sicura a None (scoring lessicale).
+    """
+    pulito = (text or "").strip()
+    if not pulito:
+        return None
+
+    provider = os.getenv("LLM_EMBED_PROVIDER", os.getenv("LLM_PROVIDER", "ollama")).strip().lower()
+    embed_model = (model or os.getenv("LLM_EMBED_MODEL", "nomic-embed-text")).strip() or "nomic-embed-text"
+
+    try:
+        if provider == "gemini":
+            api_key = os.getenv("GEMINI_API_KEY", "").strip()
+            if api_key:
+                g_model = os.getenv("GEMINI_EMBED_MODEL", "text-embedding-004").strip()
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:embedContent?key={api_key}"
+                payload = {"content": {"parts": [{"text": pulito}]}}
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                vals = (data.get("embedding") or {}).get("values")
+                if isinstance(vals, list) and vals:
+                    return [float(x) for x in vals]
+
+        if provider in {"openai", "openai_compatible"}:
+            api_key = os.getenv("OPENAI_API_KEY", "").strip()
+            base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+            if api_key or "api.openai.com" not in base_url:
+                o_model = os.getenv("OPENAI_EMBED_MODEL", "text-embedding-3-small").strip()
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                req = urllib.request.Request(
+                    f"{base_url}/embeddings",
+                    data=json.dumps({"model": o_model, "input": pulito}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                items = data.get("data") or []
+                emb = items[0].get("embedding") if items else None
+                if isinstance(emb, list) and emb:
+                    return [float(x) for x in emb]
+    except Exception:
+        pass
+
+    # Fallback / default locale su Ollama
+    try:
+        resp = ollama.embed(model=embed_model, input=pulito)
+        embeddings = resp.get("embeddings") if isinstance(resp, dict) else getattr(resp, "embeddings", None)
+        if embeddings and isinstance(embeddings[0], list):
+            return [float(x) for x in embeddings[0]]
+    except Exception:
+        return None
+    return None

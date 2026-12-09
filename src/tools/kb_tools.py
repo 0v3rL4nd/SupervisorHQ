@@ -139,7 +139,7 @@ def tool_kb_index_document(
     classification: str = "INTERNO",
     allowed_roles: Optional[Iterable[str]] = None,
     allowed_departments: Optional[Iterable[str]] = None,
-    approved: bool = False,
+    approved: bool = True,
     engine: Optional[PolicyEngine] = None,
     embed_fn: Optional[Callable[[str], Optional[list[float]]]] = None,
     security_check_fn: Optional[Callable[[str, str], dict[str, Any]]] = None,

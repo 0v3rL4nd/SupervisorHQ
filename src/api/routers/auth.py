@@ -4,10 +4,11 @@ from fastapi.responses import RedirectResponse
 
 from src.api.deps import ottieni_ip_client
 from src.api.schemas import LoginRequest
-from src.core.auth import CurrentUser
+from src.core.auth import CurrentUser, normalizza_ruolo
 from src.core.capabilities import calcola_capabilities, get_current_employee
 from src.core.database import (
     autentica_dipendente,
+    get_connection,
     ottieni_dipendente,
     registra_evento_sicurezza,
     registra_tentativo_login_fallito,
@@ -84,12 +85,27 @@ def login_operatore(req: LoginRequest, request: Request):
         raise HTTPException(status_code=401, detail="Credenziali non valide.")
 
     reset_lockout_account(dipendente["username"])
-    token = crea_token(dipendente["username"], dipendente["ruolo"], ip_address=ip)
+    ruolo_norm = normalizza_ruolo(dipendente["ruolo"])
+    token = crea_token(dipendente["username"], ruolo_norm, ip_address=ip)
     return {
         "access_token": token,
         "token_type": "bearer",
+        "username": dipendente["username"],
         "nome": dipendente["nome_completo"],
+        "ruolo": ruolo_norm,
         "reparto": dipendente["reparto"],
+    }
+
+
+@router.get("/me")
+def get_profilo_corrente(user: CurrentUser = Depends(get_current_employee)):
+    """Restituisce il profilo autenticato corrente verificando che la sessione non sia revocata."""
+    return {
+        "username": user.username,
+        "ruolo": user.ruolo,
+        "reparto": user.reparto,
+        "is_admin": user.is_admin,
+        "assegnazioni": [a.model_dump() for a in user.tutte_le_assegnazioni()],
     }
 
 

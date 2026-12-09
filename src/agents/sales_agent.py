@@ -3,11 +3,11 @@ from __future__ import annotations
 import json
 from typing import Literal, Optional
 
-import ollama
 from pydantic import BaseModel, Field, ValidationError
 
 from src.core.auth import CurrentUser
 from src.core.database import ottieni_dipendente, registra_evento_sicurezza
+from src.core.llm_router import genera_risposta_llm
 from src.core.policy_engine import PolicyEngine
 from src.core.policy_pep import ApprovalRequiredError, PolicyDeniedError, execute_with_policy
 from src.core.security_guard import ispeziona_output_dlp
@@ -18,8 +18,6 @@ from src.tools.sales_tools import (
     ottieni_catalogo_soluzioni,
 )
 
-MODELLO_LLM = "qwen2.5:14b"
-OPZIONI_LLM = {"num_ctx": 8192, "temperature": 0.1}
 _POLICY_ENGINE_COMMERCIALE = PolicyEngine()
 
 
@@ -97,15 +95,16 @@ def nodo_commerciale(state: PraticaUfficioState) -> dict:
         f"{json.dumps(schema, indent=2)}"
     )
 
-    risp = ollama.chat(
-        model=MODELLO_LLM,
-        messages=[{"role": "user", "content": prompt}],
-        format="json",
-        options=OPZIONI_LLM,
+    risp = genera_risposta_llm(
+        prompt=prompt,
+        complexity="medium",
+        json_mode=True,
+        caller="agente_commerciale",
+        username=mittente,
     )
 
     try:
-        cmd = AzioneCommerciale.model_validate_json(risp["message"]["content"].strip())
+        cmd = AzioneCommerciale.model_validate_json(risp.content)
     except ValidationError as e:
         print(f"   -> [⚠️ ERRORE PYDANTIC COMMERCIALE] {e}")
         return {

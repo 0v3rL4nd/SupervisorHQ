@@ -1,6 +1,6 @@
 import os
 import traceback
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, Query
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 
@@ -17,6 +17,7 @@ from src.api.schemas import (
     RigeneraAzioneVerbaleRequest,
     VerbaleTestoRequest,
 )
+from src.core.async_jobs import registra_job_handler, accoda_job
 from src.core.auth import CurrentUser
 from src.core.capabilities import get_current_employee, require_admin, require_department
 from src.core.database import (
@@ -30,6 +31,7 @@ from src.core.database import (
     registra_evento_sicurezza,
     utente_puo_leggere_documento,
 )
+from src.core.rbac_rag import indicizza_documento_rbac
 from src.core.security_guard import (
     MAX_FILE_SIZE_BYTES,
     analizza_sicurezza_testo,
@@ -75,6 +77,33 @@ def _traccia_verbale_su_blackboard(risultato: dict, username: str, fonte: str) -
         obiettivo=f"Verbale ({fonte}): {risultato.get('titolo', 'Riunione')}",
         passaggi=passaggi,
     )
+
+
+def _job_handler_verbale_file(payload: dict) -> dict:
+    risultato = elabora_verbale(
+        payload["testo"],
+        username=payload["username"],
+        fonte=payload["fonte"],
+    )
+    _traccia_verbale_su_blackboard(risultato, payload["username"], payload["fonte"])
+    return risultato
+
+
+def _job_handler_kb_reindex(payload: dict) -> dict:
+    esito = _sincronizza_indice_kb()
+    registra_evento_sicurezza(
+        modulo="KB_INDEX",
+        livello_rischio="BASSO",
+        azione="KB_REINDEXED",
+        dettaglio=esito,
+        utente_o_mittente=payload.get("username", "sistema"),
+        contesto="background_job",
+    )
+    return {"messaggio": esito}
+
+
+registra_job_handler("VERBALE_UPLOAD", _job_handler_verbale_file)
+registra_job_handler("KB_REINDEX", _job_handler_kb_reindex)
 
 
 # --- VERBALI DI RIUNIONE ---
@@ -193,6 +222,7 @@ def api_verbale_da_testo(
 @router.post("/verbali/upload")
 async def api_verbale_da_file(
     file: UploadFile = File(...),
+    async_mode: bool = Query(False),
     user: CurrentUser = Depends(get_current_employee),
 ):
     try:
@@ -206,6 +236,15 @@ async def api_verbale_da_file(
         if not testo:
             raise HTTPException(status_code=400, detail="Impossibile estrarre testo dal file caricato.")
         fonte = f"FILE:{file.filename}"
+
+        if async_mode:
+            job = accoda_job(
+                "VERBALE_UPLOAD",
+                {"testo": testo, "username": user.username, "fonte": fonte},
+                created_by=user.username,
+            )
+            return {"status": "queued", "job": job}
+
         risultato = await run_in_threadpool(elabora_verbale, testo, user.username, fonte)
         await run_in_threadpool(_traccia_verbale_su_blackboard, risultato, user.username, fonte)
         return {"status": "ok", "dati": risultato}
@@ -214,7 +253,6 @@ async def api_verbale_da_file(
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Errore elaborazione file: {str(e)}")
-
 
 @router.post("/verbali/azioni/{azione_id}/rifiuta")
 def api_rifiuta_azione_verbale(
@@ -265,7 +303,7 @@ def api_elimina_verbale(
     return {"status": "ok", "messaggio": f"Verbale #{verbale_id} eliminato."}
 
 
-# --- ARCHIVIO DOCUMENTI AZIENDALI (cartella docs/ & Knowledge Base) ---
+# --- ARCHIVIO DOCUMENTI AZIENDALI (cartella docs/ & Knowledge Base RBAC) ---
 @router.get("/documenti")
 def api_lista_documenti(user: CurrentUser = Depends(get_current_employee)):
     """Restituisce i documenti aziendali filtrati in base all'ACL di reparto e ruolo dell'utente."""
@@ -430,24 +468,54 @@ def api_elimina_documento(
 
 
 def _sincronizza_indice_kb() -> str:
-    """Invoca l'indicizzazione RAG se esposta dai moduli kb_tools/rag_tools, altrimenti verifica docs/."""
-    for mod_name in ("src.tools.kb_tools", "src.tools.rag_tools"):
+    """Indicizza tutti i file validi in docs/ dentro il motore RBAC-RAG SQLite rispettando le ACL."""
+    system_indexer = CurrentUser(
+        username="system_kb_indexer",
+        ruolo="admin",
+        reparto="Direzione",
+        jti="system:kb-sync",
+    )
+    indicizzati = 0
+
+    for nome in sorted(os.listdir(DOCS_DIR)):
+        if nome.startswith("."):
+            continue
+        full = os.path.join(DOCS_DIR, nome)
+        if not os.path.isfile(full):
+            continue
+
+        with open(full, "rb") as f:
+            contenuto = f.read()
+
+        testo = estrai_testo_da_bytes(contenuto, nome)
+        if not testo or not testo.strip():
+            continue
+
+        acl = ottieni_acl_documento(nome) or {
+            "livello_riservatezza": "INTERNO",
+            "reparti_autorizzati": [],
+            "ruoli_autorizzati": ["admin", "manager", "operatore"],
+        }
         try:
-            mod = __import__(mod_name, fromlist=["*"])
-            for fn_name in ("indicizza_documenti", "ricostruisci_indice", "aggiorna_indice_kb", "indicizza_kb"):
-                fn = getattr(mod, fn_name, None)
-                if callable(fn):
-                    res = fn()
-                    return str(res) if res else f"Indice aggiornato tramite {fn_name}()."
+            indicizza_documento_rbac(
+                nome_file=nome,
+                titolo=nome,
+                testo=testo,
+                user=system_indexer,
+                classification=acl["livello_riservatezza"],
+                allowed_roles=acl["ruoli_autorizzati"],
+                allowed_departments=acl["reparti_autorizzati"] or ["*"],
+            )
+            indicizzati += 1
         except Exception:
             continue
 
-    totale = sum(1 for n in os.listdir(DOCS_DIR) if os.path.isfile(os.path.join(DOCS_DIR, n)))
-    return f"Knowledge Base allineata con {totale} documenti attivi in docs/."
+    return f"Knowledge Base RBAC sincronizzata ({indicizzati} documenti indicizzati)."
 
 
 @router.post("/documenti/indicizza")
 async def api_reindicizza_kb(
+    async_mode: bool = Query(False),
     user: CurrentUser = Depends(
         require_department(
             "Assistenza Tecnica",
@@ -461,6 +529,10 @@ async def api_reindicizza_kb(
     ),
 ):
     """Forza l'allineamento/indicizzazione della Knowledge Base su tutti i file presenti in docs/."""
+    if async_mode:
+        job = accoda_job("KB_REINDEX", {"username": user.username}, created_by=user.username)
+        return {"status": "queued", "job": job}
+
     esito = await run_in_threadpool(_sincronizza_indice_kb)
     registra_evento_sicurezza(
         modulo="KB_INDEX",

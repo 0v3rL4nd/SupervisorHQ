@@ -5,8 +5,6 @@ from datetime import datetime
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-import ollama
-
 from src.agents.minutes.policy_helpers import (
     risolvi_email_partecipanti,
     risolvi_username_assegnatario,
@@ -21,8 +19,6 @@ from src.agents.minutes.schemas import (
     AnalisiVerbale,
     AzioneRigenerata,
     MAPPA_AGENTI,
-    MODELLO_LLM,
-    OPZIONI_LLM,
 )
 from src.core.database import (
     aggiorna_azione_verbale,
@@ -32,6 +28,7 @@ from src.core.database import (
     ottieni_tutte_le_soluzioni,
     salva_verbale_con_azioni,
 )
+from src.core.llm_router import genera_risposta_llm
 from src.core.security_guard import analizza_sicurezza_testo
 from src.tools.billing_tools import ottieni_tutte_le_fatture
 
@@ -64,6 +61,7 @@ def rigenera_azione_verbale(
     tipo = azione["tipo"]
     payload_base = payload_corrente if payload_corrente is not None else (azione.get("payload") or {})
     adesso = datetime.now(ZoneInfo("Europe/Rome"))
+    schema = AzioneRigenerata.model_json_schema()
 
     prompt = (
         f"Sei l'agente {azione.get('agente_competente', 'SupervisorHQ')}. "
@@ -78,17 +76,19 @@ def rigenera_azione_verbale(
         "- Per EMAIL riscrivi un corpo professionale e pronto all'invio.\n"
         "- Per RIUNIONE converti eventuali date relative in ISO YYYY-MM-DDTHH:MM:00.\n"
         "- Per CATALOGO usa solo azione in ['CREA', 'AGGIORNA', 'ELIMINA']; per FATTURA solo ['EMETTI', 'PAGA', 'AGGIORNA', 'ELIMINA'].\n"
-        "- Restituisci SOLO JSON valido conforme allo schema richiesto."
+        "- Restituisci SOLO JSON valido conforme a questo schema:\n"
+        f"{json.dumps(schema, indent=2)}"
     )
 
-    risp = ollama.chat(
-        model=MODELLO_LLM,
-        messages=[{"role": "user", "content": prompt}],
-        format=AzioneRigenerata.model_json_schema(),
-        options=OPZIONI_LLM,
+    risp = genera_risposta_llm(
+        prompt=prompt,
+        complexity="medium",
+        json_mode=True,
+        caller="minutes_rigenera_azione",
+        username=username,
     )
 
-    nuova = AzioneRigenerata.model_validate_json(risp["message"]["content"].strip())
+    nuova = AzioneRigenerata.model_validate_json(risp.content)
     payload_finale = {**payload_base, **(nuova.payload or {})}
 
     aggiorna_azione_verbale(azione_id, nuova.descrizione.strip(), payload_finale)
@@ -171,7 +171,7 @@ def _costruisci_azioni_da_analisi(analisi: AnalisiVerbale, rubrica: list[dict], 
                         testo_file = leggi_documento_locale(percorso_src)
                         if testo_file:
                             corpo_finale = arricchisci_corpo_email_con_file(
-                                corpo_finale, item.includi_contenuto_file, testo_file
+                                corpo_finale, item.includi_contenuto_file, testo_file, username=username
                             )
                     except Exception as e:
                         print(f"⚠️ [VERBALI] Impossibile leggere '{percorso_src}': {e}")
@@ -276,6 +276,7 @@ def elabora_verbale(testo: str, username: str, fonte: str = "TESTO") -> dict:
         for f in fatture_attuali
     ) or "Nessuna fattura registrata."
 
+    schema = AnalisiVerbale.model_json_schema()
     prompt = (
         "Sei l'Agente Verbali di SupervisorHQ. Analizza il testo qui sotto ed estrai "
         "un titolo sintetico, un breve riepilogo, eventuali riunioni da schedulare o spostare, "
@@ -295,19 +296,21 @@ def elabora_verbale(testo: str, username: str, fonte: str = "TESTO") -> dict:
         "- Se il verbale chiede di emettere, pagare, aggiornare o eliminare una fattura, usa operazioni_fatture (e NON duplicarlo in action_items).\n"
         "- Se una frase chiede di inviare un'email includendo o allegando un documento, DEVI sempre creare l'elemento in action_items con richiede_email=true (compilando includi_contenuto_file e/o allegato_richiesto), NON limitarti a metterlo solo in documenti_citati.\n"
         "- Indica sempre il responsabile reale dell'attività nel campo responsabile quando citato nel verbale.\n"
-        "- Compila esclusivamente i campi richiesti dallo schema JSON."
+        "- Rispondi ESCLUSIVAMENTE con un JSON valido conforme a questo schema:\n"
+        f"{json.dumps(schema, indent=2)}"
     )
 
-    print(f"📝 [VERBALI] Avvio analisi AI con {MODELLO_LLM} (fonte: {fonte}, caratteri: {len(testo)})...")
-    risp = ollama.chat(
-        model=MODELLO_LLM,
-        messages=[{"role": "user", "content": prompt}],
-        format=AnalisiVerbale.model_json_schema(),
-        options=OPZIONI_LLM,
+    print(f"📝 [VERBALI] Avvio analisi AI tramite LLM Router (fonte: {fonte}, caratteri: {len(testo)})...")
+    risp = genera_risposta_llm(
+        prompt=prompt,
+        complexity="medium",
+        json_mode=True,
+        caller="minutes_elabora_verbale",
+        username=username,
     )
-    print("✅ [VERBALI] Risposta ricevuta da Ollama, validazione Pydantic in corso...")
+    print(f"✅ [VERBALI] Risposta ricevuta da {risp.provider}:{risp.model} ({risp.latency_ms}ms), validazione Pydantic in corso...")
 
-    analisi = AnalisiVerbale.model_validate_json(risp["message"]["content"].strip())
+    analisi = AnalisiVerbale.model_validate_json(risp.content)
     azioni = _costruisci_azioni_da_analisi(analisi, rubrica, username)
 
     fonte_finale = fonte

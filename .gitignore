@@ -1,14 +1,22 @@
-@"
+# Segreti, credenziali e token OAuth
 credentials.json
 token*.json
 tokens/
 .env
+
+# Database locali e journaling SQLite WAL/SHM
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.bak
+*.corrupted
+chroma_db/
+
+# Ambienti virtuali, cache e IDE
 .venv/
 venv/
 __pycache__/
 *.py[cod]
-*.db
-*.db-journal
-chroma_db/
+.pytest_cache/
 .idea/
-"@ | Set-Content -Path .gitignore -Encoding utf8

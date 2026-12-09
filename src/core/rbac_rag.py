@@ -8,7 +8,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Optional
 
-import ollama
+from src.core.llm_router import genera_embedding_llm
 from pydantic import BaseModel
 
 from src.core.auth import CurrentUser
@@ -148,17 +148,8 @@ def chunk_testo(testo: str, max_chars: int = 700, overlap: int = 100) -> list[st
 
     return chunks
 
-
 def _default_embed_fn(text: str) -> Optional[list[float]]:
-    try:
-        resp = ollama.embed(model=EMBEDDING_MODEL_DEFAULT, input=text)
-        embeddings = resp.get("embeddings") if isinstance(resp, dict) else getattr(resp, "embeddings", None)
-        if embeddings and isinstance(embeddings[0], list):
-            return [float(x) for x in embeddings[0]]
-    except Exception:
-        return None
-    return None
-
+    return genera_embedding_llm(text, model=EMBEDDING_MODEL_DEFAULT)
 
 def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     if not vec_a or not vec_b or len(vec_a) != len(vec_b):

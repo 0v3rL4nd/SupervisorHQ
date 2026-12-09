@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Optional
 
 from src.core.db.connection import TZ_ROME, get_connection
@@ -81,7 +81,6 @@ def utente_puo_leggere_documento(
 
     acl = ottieni_acl_documento(filename)
     if not acl:
-        # Documenti legacy senza ACL esplicita: visibili ai reparti interni
         return True, "Documento standard senza restrizioni."
 
     reparti_ammessi = {r.strip().lower() for r in acl["reparti_autorizzati"]}
@@ -188,6 +187,58 @@ def ottieni_contesto_crm_cliente(email_cliente: str) -> dict[str, Any]:
     }
 
 
+def lista_clienti_crm(limite: int = 100) -> list[dict[str, Any]]:
+    """Restituisce l'elenco dei clienti CRM arricchito con conteggio ticket e fatture."""
+    try:
+        with get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT email_cliente, ragione_sociale, tier_cliente, note_storiche, ultimo_contatto
+                FROM clienti_crm
+                ORDER BY ultimo_contatto DESC
+                LIMIT ?
+                """,
+                (limite,),
+            ).fetchall()
+
+            clienti: list[dict[str, Any]] = []
+            for r in rows:
+                email = (r["email_cliente"] or "").strip().lower()
+                tk_count = 0
+                fat_count = 0
+                try:
+                    tk_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM ticket WHERE LOWER(email_cliente) = ?",
+                            (email,),
+                        ).fetchone()[0]
+                    )
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    fat_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM fatture WHERE LOWER(email_cliente) = ?",
+                            (email,),
+                        ).fetchone()[0]
+                    )
+                except sqlite3.OperationalError:
+                    pass
+
+                clienti.append({
+                    "email_cliente": r["email_cliente"],
+                    "ragione_sociale": r["ragione_sociale"] or "-",
+                    "tier_cliente": r["tier_cliente"] or "STANDARD",
+                    "note_storiche": r["note_storiche"] or "",
+                    "ultimo_contatto": r["ultimo_contatto"] or "-",
+                    "ticket_count": tk_count,
+                    "fatture_count": fat_count,
+                })
+            return clienti
+    except sqlite3.OperationalError:
+        return []
+
+
 # ==============================================================================
 # 3. MEMORIA CONVERSAZIONALE CHAT INTERNA & STATO BLACKBOARD
 # ==============================================================================
@@ -240,207 +291,6 @@ def ottieni_storico_chat_interna(username: str, session_id: str = "default", lim
         return risultati
 
 
-def salva_stato_blackboard(
-    task_id: str,
-    richiedente: str,
-    stato: str,
-    piano: list[dict[str, Any]],
-    contributi: dict[str, Any],
-    delegation_chain: list[str],
-    iterazioni: int,
-) -> None:
-    ts = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
-    with get_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO task_collaborativi
-                (task_id, richiedente, stato, piano_json, contributi_json, delegation_chain_json, iterazioni, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(task_id) DO UPDATE SET
-                stato = excluded.stato,
-                piano_json = excluded.piano_json,
-                contributi_json = excluded.contributi_json,
-                delegation_chain_json = excluded.delegation_chain_json,
-                iterazioni = excluded.iterazioni,
-                updated_at = excluded.updated_at
-            """,
-            (
-                task_id,
-                richiedente,
-                stato,
-                json.dumps(piano, ensure_ascii=False),
-                json.dumps(contributi, ensure_ascii=False),
-                json.dumps(delegation_chain, ensure_ascii=False),
-                iterazioni,
-                ts,
-            ),
-        )
-        conn.commit()
-
-def lista_task_collaborativi(limite: int = 50) -> list[dict[str, Any]]:
-    """Restituisce lo storico delle esecuzioni della BlackboardCollaborativa."""
-    try:
-        with get_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT task_id, richiedente, stato, piano_json, contributi_json,
-                       delegation_chain_json, iterazioni, updated_at
-                FROM task_collaborativi
-                ORDER BY updated_at DESC
-                LIMIT ?
-                """,
-                (limite,),
-            ).fetchall()
-            risultati: list[dict[str, Any]] = []
-            for r in rows:
-                risultati.append({
-                    "task_id": r["task_id"],
-                    "richiedente": r["richiedente"],
-                    "stato": r["stato"],
-                    "piano": json.loads(r["piano_json"] or "[]"),
-                    "contributi": json.loads(r["contributi_json"] or "{}"),
-                    "delegation_chain": json.loads(r["delegation_chain_json"] or "[]"),
-                    "iterazioni": int(r["iterazioni"] or 0),
-                    "updated_at": r["updated_at"],
-                })
-            return risultati
-    except sqlite3.OperationalError:
-        return []
-
-
-def lista_clienti_crm(limite: int = 100) -> list[dict[str, Any]]:
-    """Restituisce l'elenco dei clienti CRM arricchito con conteggio ticket e fatture."""
-    try:
-        with get_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT email_cliente, ragione_sociale, tier_cliente, note_storiche, ultimo_contatto
-                FROM clienti_crm
-                ORDER BY ultimo_contatto DESC
-                LIMIT ?
-                """,
-                (limite,),
-            ).fetchall()
-
-            clienti: list[dict[str, Any]] = []
-            for r in rows:
-                email = (r["email_cliente"] or "").strip().lower()
-                tk_count = 0
-                fat_count = 0
-                try:
-                    tk_count = int(
-                        conn.execute(
-                            "SELECT COUNT(*) FROM ticket WHERE LOWER(email_cliente) = ?",
-                            (email,),
-                        ).fetchone()[0]
-                    )
-                except sqlite3.OperationalError:
-                    pass
-                try:
-                    fat_count = int(
-                        conn.execute(
-                            "SELECT COUNT(*) FROM fatture WHERE LOWER(email_cliente) = ?",
-                            (email,),
-                        ).fetchone()[0]
-                    )
-                except sqlite3.OperationalError:
-                    pass
-
-                clienti.append({
-                    "email_cliente": r["email_cliente"],
-                    "ragione_sociale": r["ragione_sociale"] or "-",
-                    "tier_cliente": r["tier_cliente"] or "STANDARD",
-                    "note_storiche": r["note_storiche"] or "",
-                    "ultimo_contatto": r["ultimo_contatto"] or "-",
-                    "ticket_count": tk_count,
-                    "fatture_count": fat_count,
-                })
-            return clienti
-    except sqlite3.OperationalError:
-        return []
-
-def lista_task_collaborativi(limite: int = 50) -> list[dict[str, Any]]:
-    """Restituisce lo storico delle esecuzioni della BlackboardCollaborativa."""
-    try:
-        with get_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT task_id, richiedente, stato, piano_json, contributi_json,
-                       delegation_chain_json, iterazioni, updated_at
-                FROM task_collaborativi
-                ORDER BY updated_at DESC
-                LIMIT ?
-                """,
-                (limite,),
-            ).fetchall()
-            risultati: list[dict[str, Any]] = []
-            for r in rows:
-                risultati.append({
-                    "task_id": r["task_id"],
-                    "richiedente": r["richiedente"],
-                    "stato": r["stato"],
-                    "piano": json.loads(r["piano_json"] or "[]"),
-                    "contributi": json.loads(r["contributi_json"] or "{}"),
-                    "delegation_chain": json.loads(r["delegation_chain_json"] or "[]"),
-                    "iterazioni": int(r["iterazioni"] or 0),
-                    "updated_at": r["updated_at"],
-                })
-            return risultati
-    except sqlite3.OperationalError:
-        return []
-
-
-def lista_clienti_crm(limite: int = 100) -> list[dict[str, Any]]:
-    """Restituisce l'elenco dei clienti CRM arricchito con conteggio ticket e fatture."""
-    try:
-        with get_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT email_cliente, ragione_sociale, tier_cliente, note_storiche, ultimo_contatto
-                FROM clienti_crm
-                ORDER BY ultimo_contatto DESC
-                LIMIT ?
-                """,
-                (limite,),
-            ).fetchall()
-
-            clienti: list[dict[str, Any]] = []
-            for r in rows:
-                email = (r["email_cliente"] or "").strip().lower()
-                tk_count = 0
-                fat_count = 0
-                try:
-                    tk_count = int(
-                        conn.execute(
-                            "SELECT COUNT(*) FROM ticket WHERE LOWER(email_cliente) = ?",
-                            (email,),
-                        ).fetchone()[0]
-                    )
-                except sqlite3.OperationalError:
-                    pass
-                try:
-                    fat_count = int(
-                        conn.execute(
-                            "SELECT COUNT(*) FROM fatture WHERE LOWER(email_cliente) = ?",
-                            (email,),
-                        ).fetchone()[0]
-                    )
-                except sqlite3.OperationalError:
-                    pass
-
-                clienti.append({
-                    "email_cliente": r["email_cliente"],
-                    "ragione_sociale": r["ragione_sociale"] or "-",
-                    "tier_cliente": r["tier_cliente"] or "STANDARD",
-                    "note_storiche": r["note_storiche"] or "",
-                    "ultimo_contatto": r["ultimo_contatto"] or "-",
-                    "ticket_count": tk_count,
-                    "fatture_count": fat_count,
-                })
-            return clienti
-    except sqlite3.OperationalError:
-        return []
-
 def _assicura_tabella_blackboard(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
@@ -482,7 +332,7 @@ def salva_stato_blackboard(
     iterazioni: int = 0,
     obiettivo_globale: str = "",
 ) -> None:
-    now_iso = datetime.now(timezone.utc).isoformat()
+    ts = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
     with get_connection() as conn:
         _assicura_tabella_blackboard(conn)
         conn.execute(
@@ -509,7 +359,7 @@ def salva_stato_blackboard(
                 json.dumps(contributi, ensure_ascii=False, default=str),
                 json.dumps(delegation_chain, ensure_ascii=False),
                 int(iterazioni),
-                now_iso,
+                ts,
             ),
         )
         conn.commit()

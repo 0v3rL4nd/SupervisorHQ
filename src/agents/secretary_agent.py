@@ -5,11 +5,11 @@ from datetime import datetime
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
-import ollama
 from pydantic import BaseModel, Field, ValidationError
 
 from src.core.auth import CurrentUser
 from src.core.database import ottieni_dipendente, registra_evento_sicurezza
+from src.core.llm_router import genera_risposta_llm
 from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
 from src.core.policy_pep import ApprovalRequiredError, PolicyDeniedError, execute_with_policy
 from src.core.security_guard import ispeziona_output_dlp
@@ -21,8 +21,6 @@ from src.tools.calendar_tools import (
     verifica_disponibilita,
 )
 
-MODELLO_LLM = "qwen2.5:14b"
-OPZIONI_LLM = {"num_ctx": 8192, "temperature": 0.1}
 _POLICY_ENGINE_AGENDA = PolicyEngine()
 
 
@@ -100,15 +98,16 @@ def nodo_agenda(state: PraticaUfficioState) -> dict:
         f"{json.dumps(schema, indent=2)}"
     )
 
-    risp = ollama.chat(
-        model=MODELLO_LLM,
-        messages=[{"role": "user", "content": prompt}],
-        format="json",
-        options=OPZIONI_LLM,
+    risp = genera_risposta_llm(
+        prompt=prompt,
+        complexity="medium",
+        json_mode=True,
+        caller="agente_agenda",
+        username=mittente or "sistema_pratiche",
     )
 
     try:
-        cmd = AzioneAgenda.model_validate_json(risp["message"]["content"].strip())
+        cmd = AzioneAgenda.model_validate_json(risp.content)
     except ValidationError as e:
         print(f"   -> [⚠️ ERRORE PYDANTIC AGENDA] {e}")
         return {

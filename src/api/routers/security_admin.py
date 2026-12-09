@@ -6,8 +6,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 
 from src.api.schemas import AggiornaAssegnazioniRequest, AggiornaPolicyRuleRequest, CreaDipendenteRequest
+from src.core.async_jobs import lista_jobs, ottieni_job
 from src.core.auth import CurrentUser
-from src.core.capabilities import require_admin, require_department
+from src.core.capabilities import require_admin, require_department, get_current_employee
 from src.core.database import (
     imposta_assegnazioni_dipendente,
     lista_account_bloccati,
@@ -347,3 +348,23 @@ def api_elimina_utente_admin(
         contesto="admin_panel",
     )
     return {"status": "ok", "messaggio": f"Utente '{target}' eliminato con successo."}
+
+@router.get("/jobs")
+def api_lista_background_jobs(
+    limite: int = 30,
+    user: CurrentUser = Depends(get_current_employee),
+):
+    """Restituisce lo stato dei job asincroni in coda o completati."""
+    return {"status": "ok", "dati": lista_jobs(limite=min(limite, 100))}
+
+
+@router.get("/jobs/{job_id}")
+def api_dettaglio_background_job(
+    job_id: str,
+    user: CurrentUser = Depends(get_current_employee),
+):
+    """Restituisce stato e risultato di uno specifico job asincrono."""
+    job = ottieni_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' non trovato.")
+    return {"status": "ok", "dati": job}

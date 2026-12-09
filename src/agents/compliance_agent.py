@@ -1,15 +1,10 @@
 from __future__ import annotations
 
 import json
-import os
 from typing import Any
-
-import ollama
 
 from src.core.database import lista_policy_rules_db
 from src.core.llm_router import genera_risposta_llm
-
-MODELLO_LLM = os.getenv("OLLAMA_MODEL", "qwen2.5:14b")
 
 AGENTI_CONSULTABILI = {
     "AGENTE_SICUREZZA",

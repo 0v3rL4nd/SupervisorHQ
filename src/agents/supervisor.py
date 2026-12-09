@@ -1,18 +1,14 @@
 from __future__ import annotations
 
 import json
-import ollama
 from pydantic import BaseModel, Field, ValidationError
 
 from src.core.database import registra_evento_sicurezza
+from src.core.llm_router import genera_risposta_llm
 from src.core.schema import DecisioneSupervisore
 from src.core.security_guard import analizza_sicurezza_testo, ispeziona_output_dlp
 from src.core.state import PraticaUfficioState
 from src.tools.email_tools import invia_email
-
-# Costanti LLM
-MODELLO_LLM = "qwen2.5:14b"
-OPZIONI_LLM = {"num_ctx": 8192, "temperature": 0.1}
 
 REPARTI_COLLABORATIVI_VALIDI = {
     "AMMINISTRAZIONE",
@@ -47,7 +43,6 @@ def _normalizza_piano_reparti(
     if not coda:
         return ["SEGRETERIA_RISPONDE"]
 
-    # Se ci sono reparti specialisti, SEGRETERIA_RISPONDE non serve come step separato
     specialisti = [r for r in coda if r != "SEGRETERIA_RISPONDE"]
     return specialisti if specialisti else ["SEGRETERIA_RISPONDE"]
 
@@ -78,7 +73,6 @@ def nodo_segreteria_smistamento(state: PraticaUfficioState) -> dict:
     email_ingresso = state.get("email_in_ingresso", "")
     print(f"\n👩‍💼 [SEGRETERIA - PIANIFICAZIONE COLLABORATIVA] Analisi della mail di {mittente} in corso...")
 
-    # 1. Verifica di sicurezza sull'input (difesa in profondità anche in caso di invocazione diretta del grafo)
     check_sec = analizza_sicurezza_testo(
         email_ingresso,
         contesto=f"supervisor_smistamento ({mittente})",
@@ -132,18 +126,16 @@ def nodo_segreteria_smistamento(state: PraticaUfficioState) -> dict:
         f"{json.dumps(schema_richiesto, indent=2)}"
     )
 
-    risp = ollama.chat(
-        model=MODELLO_LLM,
-        messages=[{"role": "user", "content": prompt}],
-        format="json",
-        options=OPZIONI_LLM,
+    risp = genera_risposta_llm(
+        prompt=prompt,
+        complexity="low",
+        json_mode=True,
+        caller="supervisor_smistamento",
+        username=mittente,
     )
 
-    testo_json = risp["message"]["content"].strip()
-
     try:
-        piano_validato = PianoCollaborativoSupervisore.model_validate_json(testo_json)
-        # Validazione incrociata sul reparto principale tramite lo schema canonico DecisioneSupervisore
+        piano_validato = PianoCollaborativoSupervisore.model_validate_json(risp.content)
         decisione_base = DecisioneSupervisore(
             ragionamento=piano_validato.ragionamento,
             prossimo_reparto=piano_validato.prossimo_reparto,
@@ -173,7 +165,7 @@ def nodo_segreteria_smistamento(state: PraticaUfficioState) -> dict:
         }
 
     except ValidationError as e:
-        print(f"   -> [⚠️ ERRORE VALIDAZIONE PYDANTIC] Qwen ha generato un output non conforme: {e}")
+        print(f"   -> [⚠️ ERRORE VALIDAZIONE PYDANTIC] Output non conforme: {e}")
         return {
             "prossimo_reparto": "SEGRETERIA_RISPONDE",
             "reparto_corrente": "SEGRETERIA_RISPONDE",
@@ -258,15 +250,16 @@ def nodo_segreteria_risposta(state: PraticaUfficioState) -> dict:
         "Firma come 'Segreteria Direzionale - SupervisorHQ'."
     )
 
-    risp = ollama.chat(
-        model=MODELLO_LLM,
-        messages=[{"role": "user", "content": prompt}],
-        options={"num_ctx": 8192, "temperature": 0.4},
+    risp = genera_risposta_llm(
+        prompt=prompt,
+        complexity="high",
+        json_mode=False,
+        caller="supervisor_risposta",
+        username=mittente,
     )
 
-    testo_mail_grezzo = risp["message"]["content"].strip()
+    testo_mail_grezzo = risp.content
 
-    # Controllo Output DLP obbligatorio prima di inviare o restituire la risposta
     dlp = ispeziona_output_dlp(testo_mail_grezzo, destinatario=mittente)
     testo_mail = dlp["testo_redatto"]
     if not dlp.get("sicuro", True):
@@ -288,6 +281,37 @@ def nodo_segreteria_risposta(state: PraticaUfficioState) -> dict:
             print(f"   ❌ Errore API Gmail: {e}")
     else:
         print("   ℹ️ Invio Gmail saltato (invia_email_finale è False: gestito da un altro agente).")
+
+    if state.get("traccia_blackboard") is not False:
+        try:
+            from src.workflow.blackboard import registra_flusso_su_blackboard
+
+            contributi_raw = list(state.get("contributi_reparti") or [])
+            passaggi = []
+            for item in contributi_raw:
+                if item.startswith("[") and "]" in item:
+                    rep, testo_step = item[1:].split("]", 1)
+                    passaggi.append({
+                        "agente": rep.strip(),
+                        "obiettivo": state.get("motivo_assegnazione") or "Elaborazione reparto",
+                        "esito": testo_step.strip(),
+                        "dati": {"mittente": mittente},
+                    })
+            if not passaggi:
+                passaggi.append({
+                    "agente": state.get("reparto_corrente") or "AGENTE_SEGRETERIA",
+                    "obiettivo": state.get("motivo_assegnazione") or "Risposta diretta segreteria",
+                    "esito": testo_mail,
+                    "dati": {"mittente": mittente},
+                })
+            registra_flusso_su_blackboard(
+                canale="WORKFLOW",
+                richiedente=mittente,
+                obiettivo=str(state.get("email_in_ingresso") or "")[:160],
+                passaggi=passaggi,
+            )
+        except Exception:
+            pass
 
     return {
         "risposta_coordinata": testo_mail,

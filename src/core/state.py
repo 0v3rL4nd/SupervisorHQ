@@ -1,5 +1,5 @@
 import operator
-from typing import TypedDict, Dict, Any, Optional, Annotated, List
+from typing import Annotated, Any, Dict, List, Optional, TypedDict
 
 
 class PraticaUfficioState(TypedDict):
@@ -32,3 +32,6 @@ class PraticaUfficioState(TypedDict):
 
     # Flag per approvazione HITL nei nodi/tool
     hitl_approved: Optional[bool]
+
+    # Flag per evitare doppi record nella Blackboard quando il router chiamante traccia già il canale
+    traccia_blackboard: Optional[bool]

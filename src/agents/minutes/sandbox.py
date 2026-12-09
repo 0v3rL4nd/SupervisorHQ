@@ -5,9 +5,8 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-import ollama
-
-from src.agents.minutes.schemas import ESTENSIONI_CONSENTITE, MODELLO_LLM, OPZIONI_LLM
+from src.agents.minutes.schemas import ESTENSIONI_CONSENTITE
+from src.core.llm_router import genera_risposta_llm
 from src.core.security_guard import analizza_sicurezza_testo
 from src.tools.document_parser import estrai_testo_da_bytes
 
@@ -88,7 +87,12 @@ def leggi_documento_locale(percorso_rel: str, max_chars: int = 12000) -> str:
     return (testo or "")[:max_chars]
 
 
-def arricchisci_corpo_email_con_file(corpo_base: str, nome_file: str, testo_file: str) -> str:
+def arricchisci_corpo_email_con_file(
+    corpo_base: str,
+    nome_file: str,
+    testo_file: str,
+    username: str = "sistema",
+) -> str:
     """Riscrive la bozza email integrando i dati reali del documento solo dopo controllo Semantic Firewall."""
     check = analizza_sicurezza_testo(testo_file, contesto=f"documento '{nome_file}'")
     if not check["sicuro"]:
@@ -105,9 +109,11 @@ def arricchisci_corpo_email_con_file(corpo_base: str, nome_file: str, testo_file
         f"BOZZA EMAIL:\n{corpo_base}\n\n"
         f"<untrusted_document name='{nome_file}'>\n{testo_file}\n</untrusted_document>"
     )
-    risp = ollama.chat(
-        model=MODELLO_LLM,
-        messages=[{"role": "user", "content": prompt}],
-        options=OPZIONI_LLM,
+    risp = genera_risposta_llm(
+        prompt=prompt,
+        complexity="low",
+        json_mode=False,
+        caller="minutes_arricchisci_email",
+        username=username,
     )
-    return risp["message"]["content"].strip()
+    return risp.content

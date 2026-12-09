@@ -75,7 +75,25 @@ def api_crea_fattura(
 ):
     try:
         numero = crea_nuova_fattura(req.importo)
-        return {"status": "ok", "numero_fattura": numero}
+        snap = registra_flusso_su_blackboard(
+            canale="CONTABILITA",
+            richiedente=user.username,
+            obiettivo=f"Emissione fattura {numero} (€ {req.importo:.2f})",
+            passaggi=[
+                {
+                    "agente": "AGENTE_CONTABILITA",
+                    "obiettivo": f"Creazione fattura {numero}",
+                    "esito": f"Emessa fattura {numero} per € {req.importo:.2f}.",
+                    "dati": {"numero_fattura": numero, "importo": req.importo},
+                }
+            ],
+        )
+        return {
+            "status": "ok",
+            "numero_fattura": numero,
+            "task_id": snap["task_id"],
+            "delegation_chain": snap["delegation_chain"],
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -87,7 +105,25 @@ def api_paga_fattura(
 ):
     try:
         esito = gestisci_pagamento(req.numero_fattura, req.importo_pagato)
-        return {"status": "ok", "messaggio": esito}
+        snap = registra_flusso_su_blackboard(
+            canale="CONTABILITA",
+            richiedente=user.username,
+            obiettivo=f"Registrazione incasso {req.numero_fattura} (€ {req.importo_pagato})",
+            passaggi=[
+                {
+                    "agente": "AGENTE_CONTABILITA",
+                    "obiettivo": f"Incasso su {req.numero_fattura}",
+                    "esito": esito,
+                    "dati": {"numero_fattura": req.numero_fattura, "importo_pagato": req.importo_pagato},
+                }
+            ],
+        )
+        return {
+            "status": "ok",
+            "messaggio": esito,
+            "task_id": snap["task_id"],
+            "delegation_chain": snap["delegation_chain"],
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -116,52 +152,3 @@ def api_elimina_fattura(
     if not eliminata:
         raise HTTPException(status_code=404, detail=f"Fattura {numero_fattura} non trovata.")
     return {"status": "ok", "messaggio": f"Fattura {numero_fattura} eliminata."}
-
-@router.post("/fatture/nuova")
-def api_crea_fattura(
-    req: NuovaFatturaRequest,
-    user: CurrentUser = Depends(require_department("Amministrazione", "Contabilità", ruoli_ammessi={"manager"})),
-):
-    try:
-        numero = crea_nuova_fattura(req.importo)
-        registra_flusso_su_blackboard(
-            canale="CONTABILITA",
-            richiedente=user.username,
-            obiettivo=f"Emissione fattura {numero} (€ {req.importo:.2f})",
-            passaggi=[
-                {
-                    "agente": "AGENTE_CONTABILITA",
-                    "obiettivo": f"Creazione fattura {numero}",
-                    "esito": f"Emessa fattura {numero} per € {req.importo:.2f}.",
-                    "dati": {"numero_fattura": numero, "importo": req.importo},
-                }
-            ],
-        )
-        return {"status": "ok", "numero_fattura": numero}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/fatture/paga")
-def api_paga_fattura(
-    req: PagamentoRequest,
-    user: CurrentUser = Depends(require_department("Amministrazione", "Contabilità", ruoli_ammessi={"manager"})),
-):
-    try:
-        esito = gestisci_pagamento(req.numero_fattura, req.importo_pagato)
-        registra_flusso_su_blackboard(
-            canale="CONTABILITA",
-            richiedente=user.username,
-            obiettivo=f"Registrazione incasso {req.numero_fattura} (€ {req.importo_pagato:.2f})",
-            passaggi=[
-                {
-                    "agente": "AGENTE_CONTABILITA",
-                    "obiettivo": f"Incasso su {req.numero_fattura}",
-                    "esito": esito,
-                    "dati": {"numero_fattura": req.numero_fattura, "importo_pagato": req.importo_pagato},
-                }
-            ],
-        )
-        return {"status": "ok", "messaggio": esito}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))

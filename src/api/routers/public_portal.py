@@ -6,13 +6,18 @@ from pydantic import EmailStr
 
 from src.api.deps import STATIC_DIR, ottieni_ip_client, ufficio
 from src.api.schemas import RichiestaPratica, RispostaPratica
-from src.core.database import lista_tutti_ticket, ottieni_tutte_le_soluzioni
+from src.core.database import (
+    aggiorna_profilo_crm,
+    lista_tutti_ticket,
+    ottieni_tutte_le_soluzioni,
+)
 from src.core.security_guard import (
     MAX_CHARS_PRATICA,
     analizza_sicurezza_testo,
     ispeziona_output_dlp,
     verifica_rate_limit,
 )
+from src.workflow.blackboard import registra_flusso_su_blackboard
 
 router = APIRouter(tags=["Portale Clienti & Pagine"])
 
@@ -22,9 +27,6 @@ def serve_dashboard():
     index_path = os.path.join(STATIC_DIR, "index.html")
     with open(index_path, "r", encoding="utf-8") as f:
         return f.read()
-
-
-from fastapi.responses import HTMLResponse, RedirectResponse
 
 
 @router.get("/verbali")
@@ -104,6 +106,7 @@ def smista_nuova_pratica(richiesta: RichiestaPratica, request: Request):
         "mittente": richiesta.mittente,
         "storico_conversazione": [f"CLIENTE: {testo_pulito}"],
         "invia_email_finale": True,
+        "traccia_blackboard": False,
     }
     config = {"configurable": {"thread_id": richiesta.mittente}}
 
@@ -115,10 +118,31 @@ def smista_nuova_pratica(richiesta: RichiestaPratica, request: Request):
         if not check_out["sicuro"]:
             print(f"🛡️ [PORTALE DLP - REDATTO] Violazioni verso {richiesta.mittente}: {check_out['violazioni']}")
 
+        reparto_lavorazione = risultato.get("motivo_assegnazione", "Autonomo")
+        risposta_sicura = check_out["testo_redatto"]
+
+        aggiorna_profilo_crm(
+            email_cliente=richiesta.mittente,
+            nota_aggiuntiva=f"Richiesta Portale ({reparto_lavorazione}): {testo_pulito[:120]}",
+        )
+        registra_flusso_su_blackboard(
+            canale="PORTALE",
+            richiedente=richiesta.mittente,
+            obiettivo=testo_pulito[:160],
+            passaggi=[
+                {
+                    "agente": reparto_lavorazione,
+                    "obiettivo": f"Smistamento pratica cliente ({reparto_lavorazione})",
+                    "esito": risposta_sicura,
+                    "dati": {"mittente": richiesta.mittente, "reparto": reparto_lavorazione},
+                }
+            ],
+        )
+
         return RispostaPratica(
             status="COMPLETATA",
-            reparto_lavorazione=risultato.get("motivo_assegnazione", "Autonomo"),
-            risposta_inviata=check_out["testo_redatto"],
+            reparto_lavorazione=reparto_lavorazione,
+            risposta_inviata=risposta_sicura,
         )
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))

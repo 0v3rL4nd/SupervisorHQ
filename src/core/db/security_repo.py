@@ -9,6 +9,35 @@ from zoneinfo import ZoneInfo
 from src.core.db.connection import TZ_ROME, get_connection
 
 
+def _assicura_tabelle_soc(conn: sqlite3.Connection) -> None:
+    """Garantisce che le tabelle `active_sessions` e `account_lockouts` esistano anche su DB minimali."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS active_sessions (
+            jti TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            ip_address TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            revoked_by TEXT,
+            revoked_at TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS account_lockouts (
+            username TEXT PRIMARY KEY,
+            failed_attempts INTEGER NOT NULL DEFAULT 0,
+            locked_until TEXT,
+            last_ip TEXT,
+            updated_at TEXT
+        )
+        """
+    )
+
+
 # ==============================================================================
 # MINI-SIEM: AUDIT LOG DI SICUREZZA & TICKET
 # ==============================================================================
@@ -190,6 +219,7 @@ def registra_sessione_jwt(jti: str, username: str, ip_address: str, expires_at_i
     """Registra una nuova sessione JWT attiva su SQLite."""
     now_str = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
     with get_connection() as conn:
+        _assicura_tabelle_soc(conn)
         conn.execute(
             """
             INSERT OR REPLACE INTO active_sessions
@@ -207,6 +237,7 @@ def is_sessione_revocata(jti: str | None) -> bool:
         return False
     try:
         with get_connection() as conn:
+            _assicura_tabelle_soc(conn)
             row = conn.execute(
                 "SELECT revoked FROM active_sessions WHERE jti = ?",
                 (jti,),
@@ -220,6 +251,7 @@ def revoca_sessione_jwt(jti: str, revoked_by: str) -> bool:
     """Invalida immediatamente una singola sessione JWT."""
     now_str = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
     with get_connection() as conn:
+        _assicura_tabelle_soc(conn)
         cur = conn.execute(
             """
             UPDATE active_sessions
@@ -236,6 +268,7 @@ def revoca_tutte_sessioni_utente(target_username: str, revoked_by: str, escludi_
     """Invalida tutte le sessioni JWT attive di un utente."""
     now_str = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
     with get_connection() as conn:
+        _assicura_tabelle_soc(conn)
         if escludi_jti:
             cur = conn.execute(
                 """
@@ -262,6 +295,7 @@ def lista_sessioni_attive() -> list[dict[str, Any]]:
     """Restituisce le sessioni JWT non revocate e non ancora scadute."""
     now_utc = datetime.now(ZoneInfo("UTC"))
     with get_connection() as conn:
+        _assicura_tabelle_soc(conn)
         rows = conn.execute(
             """
             SELECT s.jti, s.username, s.ip_address, s.created_at, s.expires_at,
@@ -296,6 +330,7 @@ def verifica_stato_lockout(username: str) -> tuple[bool, int]:
 
     now = datetime.now(TZ_ROME)
     with get_connection() as conn:
+        _assicura_tabelle_soc(conn)
         row = conn.execute(
             "SELECT failed_attempts, locked_until FROM account_lockouts WHERE LOWER(username) = ?",
             (uname,),
@@ -314,7 +349,6 @@ def verifica_stato_lockout(username: str) -> tuple[bool, int]:
             residui = max(1, int((lock_dt - now).total_seconds()))
             return True, residui
 
-        # Lockout scaduto: pulizia automatica
         conn.execute(
             "UPDATE account_lockouts SET failed_attempts = 0, locked_until = NULL WHERE LOWER(username) = ?",
             (uname,),
@@ -338,6 +372,7 @@ def registra_tentativo_login_fallito(
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
 
     with get_connection() as conn:
+        _assicura_tabelle_soc(conn)
         row = conn.execute(
             "SELECT failed_attempts FROM account_lockouts WHERE LOWER(username) = ?",
             (uname.lower(),),
@@ -369,6 +404,7 @@ def reset_lockout_account(username: str) -> bool:
         return False
     now_str = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
     with get_connection() as conn:
+        _assicura_tabelle_soc(conn)
         cur = conn.execute(
             """
             UPDATE account_lockouts
@@ -385,6 +421,7 @@ def lista_account_bloccati() -> list[dict[str, Any]]:
     """Restituisce gli account bloccati o con tentativi falliti registrati."""
     now = datetime.now(TZ_ROME)
     with get_connection() as conn:
+        _assicura_tabelle_soc(conn)
         rows = conn.execute(
             """
             SELECT username, failed_attempts, locked_until, last_ip, updated_at

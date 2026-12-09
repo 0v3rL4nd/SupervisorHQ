@@ -10,6 +10,12 @@ _LOCK = threading.Lock()
 _REQUEST_LOG: dict[tuple[str, str], deque[float]] = defaultdict(deque)
 
 
+def reset_rate_limit() -> None:
+    """Azzera i contatori sliding-window del rate limiter."""
+    with _LOCK:
+        _REQUEST_LOG.clear()
+
+
 def verifica_rate_limit(
     ip: str,
     endpoint: str,

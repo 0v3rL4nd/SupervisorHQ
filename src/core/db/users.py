@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime
 from typing import Any, Optional
 
@@ -50,10 +51,14 @@ def lista_dipendenti() -> list[dict]:
 def ottieni_assegnazioni_dipendente(username: str) -> list[dict[str, str]]:
     """Restituisce tutte le coppie (ruolo, reparto) dell'utente, con fallback su `dipendenti`."""
     with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT ruolo, reparto FROM dipendenti_ruoli WHERE username = ? ORDER BY id ASC",
-            (username,),
-        ).fetchall()
+        try:
+            rows = conn.execute(
+                "SELECT ruolo, reparto FROM dipendenti_ruoli WHERE username = ? ORDER BY id ASC",
+                (username,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+
         if rows:
             return [
                 {"ruolo": normalizza_ruolo_db(r["ruolo"]), "reparto": (r["reparto"] or "Generale").strip()}

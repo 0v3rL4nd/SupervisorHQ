@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 import jwt
 from fastapi import Depends, HTTPException
@@ -17,7 +18,7 @@ SECRET_KEY = os.getenv("JWT_SECRET_KEY", "chiave_super_segreta_supervisorhq_2026
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
-security_scheme = HTTPBearer()
+security_scheme = HTTPBearer(auto_error=False)
 
 
 def crea_token(username: str, ruolo: str, ip_address: str = "unknown") -> str:
@@ -41,11 +42,16 @@ def crea_token(username: str, ruolo: str, ip_address: str = "unknown") -> str:
     return token
 
 
-def estrai_payload_token(credentials: HTTPAuthorizationCredentials = Depends(security_scheme)) -> dict:
+def estrai_payload_token(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
+) -> Optional[dict]:
     """
     Decodifica il JWT, verifica firma/scadenza e controlla che il `jti`
     non sia stato revocato dal SOC o tramite logout.
     """
+    if credentials is None:
+        return None
+
     token = credentials.credentials
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
@@ -71,6 +77,8 @@ def estrai_payload_token(credentials: HTTPAuthorizationCredentials = Depends(sec
     return payload
 
 
-def verifica_admin(payload: dict = Depends(estrai_payload_token)) -> str:
+def verifica_admin(payload: Optional[dict] = Depends(estrai_payload_token)) -> str:
     """Restituisce lo username del dipendente autenticato dopo aver verificato JWT e stato revoca."""
+    if not payload:
+        raise HTTPException(status_code=401, detail="Autenticazione richiesta.")
     return str(payload["sub"])

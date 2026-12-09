@@ -1,5 +1,4 @@
 import traceback
-import ollama
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
@@ -24,7 +23,7 @@ from src.core.database import (
     ottieni_tutte_le_soluzioni,
     salva_email_elaborata,
 )
-from src.core.llm_router import ottieni_stato_router_llm
+from src.core.llm_router import genera_risposta_llm, ottieni_stato_router_llm
 from src.core.policy_pep import PolicyDeniedError
 from src.core.security_guard import analizza_sicurezza_testo, ispeziona_output_dlp
 from src.tools.billing_tools import ottieni_tutte_le_fatture
@@ -37,6 +36,7 @@ from src.tools.email_tools import (
     segna_email_come_letta,
 )
 from src.tools.kb_tools import tool_kb_search_rbac
+from src.workflow.blackboard import registra_flusso_su_blackboard
 from src.workflow.peer_orchestrator import esegui_collaborazione_multi_agente
 
 router = APIRouter(prefix="/api/v1/amministrazione", tags=["Inbox Gmail & Chat Interna AI"])
@@ -158,6 +158,37 @@ def api_dettaglio_cliente_crm(
     return {"status": "ok", "dati": ottieni_contesto_crm_cliente(email_cliente)}
 
 
+@router.post("/crm/importa-da-storico")
+def api_importa_crm_da_storico(user: CurrentUser = Depends(get_current_employee)):
+    """Censisce automaticamente nel CRM le email clienti già presenti in Ticket e Fatture."""
+    esistenti = {c["email_cliente"].strip().lower() for c in lista_clienti_crm(limite=500)}
+    importati = 0
+
+    for t in lista_tutti_ticket():
+        em = (t.get("email_cliente") or "").strip().lower()
+        if "@" in em and em not in esistenti:
+            aggiorna_profilo_crm(
+                email_cliente=em,
+                tier_cliente="STANDARD",
+                nota_aggiuntiva=f"Importato automaticamente da ticket {t.get('codice_ticket', '')}.",
+            )
+            esistenti.add(em)
+            importati += 1
+
+    for f in ottieni_tutte_le_fatture():
+        em = (f.get("email_cliente") or "").strip().lower()
+        if "@" in em and em not in esistenti:
+            aggiorna_profilo_crm(
+                email_cliente=em,
+                tier_cliente="PRO" if float(f.get("importo") or 0) >= 1000 else "STANDARD",
+                nota_aggiuntiva=f"Importato automaticamente da fattura {f.get('numero_fattura', '')}.",
+            )
+            esistenti.add(em)
+            importati += 1
+
+    return {"status": "ok", "importati": importati, "messaggio": f"Importati {importati} nuovi profili CRM."}
+
+
 # --- INBOX GMAIL HITL ---
 @router.get("/inbox")
 def get_posta_in_arrivo(
@@ -203,15 +234,17 @@ def get_posta_in_arrivo(
                                 f"OGGETTO: {email['oggetto']}\n"
                                 f"TESTO:\n{email['testo']}"
                             )
-                            risp = ollama.chat(
-                                model="qwen2.5:14b",
-                                messages=[{"role": "user", "content": prompt_bozza}],
-                                options={"temperature": 0.1, "num_ctx": 8192},
+                            risp = genera_risposta_llm(
+                                prompt=prompt_bozza,
+                                complexity="low",
+                                json_mode=False,
+                                caller="inbox_bozza_triage",
+                                username=utente,
                             )
                             elaborata = {
                                 "stato_ai": "DA_CONFERMARE",
                                 "reparto_ai": "In attesa di conferma umana",
-                                "risposta_ai": risp["message"]["content"].strip(),
+                                "risposta_ai": risp.content,
                             }
                         except Exception as err:
                             traceback.print_exc()
@@ -270,6 +303,7 @@ def api_approva_email_inbox(
                 "mittente": req.mittente,
                 "storico_conversazione": [f"CLIENTE ({req.mittente}): {req.testo_email}"],
                 "invia_email_finale": True,
+                "traccia_blackboard": False,
             }
             config = {"configurable": {"thread_id": f"inbox_{utente}_{msg_id}"}}
             esito = ufficio.invoke(pratica, config=config)
@@ -278,7 +312,27 @@ def api_approva_email_inbox(
             risposta = esito.get("risposta_coordinata", "Elaborazione completata.")
 
         salva_email_elaborata(utente, msg_id, "ELABORATA", reparto, risposta)
-        return {"status": "ok", "stato_ai": "ELABORATA", "reparto_ai": reparto, "risposta_ai": risposta}
+        snap = registra_flusso_su_blackboard(
+            canale="INBOX",
+            richiedente=utente,
+            obiettivo=f"Email Gmail da {req.mittente}: {req.oggetto}",
+            passaggi=[
+                {
+                    "agente": reparto,
+                    "obiettivo": f"Elaborazione email '{req.oggetto}'",
+                    "esito": risposta,
+                    "dati": {"msg_id": msg_id, "mittente": req.mittente},
+                }
+            ],
+        )
+        return {
+            "status": "ok",
+            "stato_ai": "ELABORATA",
+            "reparto_ai": reparto,
+            "risposta_ai": risposta,
+            "task_id": snap["task_id"],
+            "delegation_chain": snap["delegation_chain"],
+        }
     except PermissionError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -304,12 +358,14 @@ def api_rigenera_email_inbox(
             f"TESTO EMAIL ORIGINALE:\n{req.testo_email}\n\n"
             f"ISTRUZIONI / BOZZA DELL'OPERATORE:\n{req.istruzioni_utente}"
         )
-        risp = ollama.chat(
-            model="qwen2.5:14b",
-            messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0.2, "num_ctx": 8192},
+        risp = genera_risposta_llm(
+            prompt=prompt,
+            complexity="medium",
+            json_mode=False,
+            caller="inbox_rigenera_bozza",
+            username=utente,
         )
-        nuova_bozza = risp["message"]["content"].strip()
+        nuova_bozza = risp.content
         salva_email_elaborata(
             utente,
             msg_id,
@@ -473,16 +529,16 @@ def chat_assistente_interno(
             f"DOMANDA DEL DIPENDENTE: {domanda}"
         )
 
-        risp = ollama.chat(
-            model="qwen2.5:14b",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            options={"temperature": 0.2, "num_ctx": 8192},
+        risp = genera_risposta_llm(
+            prompt=user_prompt,
+            system_prompt=system_prompt,
+            complexity="high",
+            json_mode=False,
+            caller="chat_interna_legacy",
+            username=utente,
         )
 
-        risposta_grezza = risp["message"]["content"]
+        risposta_grezza = risp.content
         check_out = ispeziona_output_dlp(risposta_grezza, destinatario=utente)
         if not check_out["sicuro"]:
             print(f"🛡️ [CHAT DLP - REDATTO] Violazioni per {utente}: {check_out['violazioni']}")
@@ -496,6 +552,7 @@ def chat_assistente_interno(
         print(f"❌ [ERRORE CHAT]: {str(e)}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @router.get("/llm/router-status")
 def api_stato_router_llm(user: CurrentUser = Depends(get_current_employee)):
