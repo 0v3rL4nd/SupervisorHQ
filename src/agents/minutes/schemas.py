@@ -3,9 +3,6 @@ from __future__ import annotations
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
-MODELLO_LLM = "qwen2.5:14b"
-OPZIONI_LLM = {"num_ctx": 8192, "temperature": 0.1}
-
 MAPPA_AGENTI = {
     "RIUNIONE": "AGENTE_AGENDA",
     "DOCUMENTO": "AGENTE_DOCUMENTI",

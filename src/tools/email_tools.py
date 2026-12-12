@@ -1,3 +1,5 @@
+"""Gmail API client tools with unified docs/ attachment sandboxing, Output DLP, and recursive MIME parsing."""
+
 from __future__ import annotations
 
 import base64
@@ -11,96 +13,56 @@ import os
 from googleapiclient.discovery import build
 
 from src.core.auth import CurrentUser
-from src.core.database import registra_evento_sicurezza
+from src.core.config import DOCS_DIR
 from src.core.google_auth import ottieni_credenziali_utente
-from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
-from src.core.policy_pep import execute_with_policy
-from src.core.security_guard import ispeziona_output_dlp
+from src.core.security import find_docs_file, ispeziona_output_dlp, resolve_safe_docs_path
+from src.tools._policy import run_protected_tool
 
-# Cartella whitelist consentita per gli allegati in uscita
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DOCS_DIR = os.path.realpath(os.path.join(BASE_DIR, "docs"))
 os.makedirs(DOCS_DIR, exist_ok=True)
 
-_EMAIL_POLICY = PolicyEngine()
 
-
-# ==========================================
-# SANDBOX FILESYSTEM PER ALLEGATI (docs/)
-# ==========================================
 def risolvi_percorso_sicuro_docs(percorso_o_nome: str) -> str | None:
-    """
-    Risolve un percorso verificando che punti a un file realmente dentro docs/.
-    Blocca Path Traversal (../), symlink esterni e file sensibili nella root.
-    """
-    if not percorso_o_nome or not percorso_o_nome.strip():
-        return None
-
-    candidato = percorso_o_nome.strip()
-    target = candidato if os.path.isabs(candidato) else os.path.join(DOCS_DIR, candidato)
-    target_real = os.path.realpath(target)
-
-    try:
-        dentro_docs = os.path.commonpath([DOCS_DIR, target_real]) == DOCS_DIR
-    except ValueError:
-        dentro_docs = False
-
-    if not dentro_docs or target_real == DOCS_DIR:
-        registra_evento_sicurezza(
-            modulo="SANDBOX",
-            livello_rischio="ALTO",
-            azione="BLOCCATO",
-            dettaglio=f"Tentativo di accesso file fuori sandbox docs/: '{percorso_o_nome}'",
-            contesto="email_attachments_sandbox",
-        )
-        return None
-
-    if not os.path.isfile(target_real):
-        return None
-
-    return target_real
+    """Resolve a path or filename strictly inside `docs/`, blocking traversal and external symlinks."""
+    return resolve_safe_docs_path(
+        percorso_o_nome,
+        docs_dir=DOCS_DIR,
+        audit_context="email_attachments_sandbox",
+    )
 
 
 def cerca_allegato_in_docs(nome_richiesto: str) -> str | None:
-    """Cerca un allegato esclusivamente all'interno di docs/ (esatto o per sottostringa sicura)."""
-    if not nome_richiesto or not nome_richiesto.strip():
-        return None
-
-    if "/" in nome_richiesto or "\\" in nome_richiesto or ".." in nome_richiesto:
-        return risolvi_percorso_sicuro_docs(nome_richiesto)
-
-    diretto = risolvi_percorso_sicuro_docs(nome_richiesto)
-    if diretto:
-        return diretto
-
-    needle = nome_richiesto.strip().lower()
-    for fname in sorted(os.listdir(DOCS_DIR)):
-        if needle in fname.lower():
-            return risolvi_percorso_sicuro_docs(fname)
-
-    return None
+    """Search for an attachment strictly inside `docs/` (exact or safe substring match)."""
+    return find_docs_file(
+        nome_richiesto,
+        docs_dir=DOCS_DIR,
+        recursive=False,
+        return_relative_to_base=False,
+        audit_context="email_attachments_sandbox",
+    )
 
 
-# ==========================================
-# CLIENT GMAIL MULTI-UTENTE
-# ==========================================
 def _ottieni_servizio_gmail(username: str = "admin"):
     creds = ottieni_credenziali_utente(username)
     return build("gmail", "v1", credentials=creds)
 
 
-def _estrai_testo_email(payload: dict, snippet: str = "") -> str:
-    """Estrae il corpo testuale (text/plain) dal payload Gmail, con fallback sullo snippet."""
-    if payload.get("mimeType") == "text/plain" and payload.get("body", {}).get("data"):
-        data = payload["body"]["data"]
+def _find_plain_text_part(part: dict) -> str | None:
+    """Recursively locate and decode the first `text/plain` leaf in a Gmail MIME tree."""
+    if part.get("mimeType") == "text/plain" and part.get("body", {}).get("data"):
+        data = part["body"]["data"]
         return base64.urlsafe_b64decode(data).decode("utf-8", errors="replace").strip()
 
-    for part in payload.get("parts", []):
-        if part.get("mimeType") == "text/plain" and part.get("body", {}).get("data"):
-            data = part["body"]["data"]
-            return base64.urlsafe_b64decode(data).decode("utf-8", errors="replace").strip()
+    for sub in part.get("parts") or []:
+        if isinstance(sub, dict):
+            found = _find_plain_text_part(sub)
+            if found:
+                return found
+    return None
 
-    return snippet
+
+def _estrai_testo_email(payload: dict, snippet: str = "") -> str:
+    """Extract `text/plain` body recursively from Gmail MIME payload with snippet fallback."""
+    return _find_plain_text_part(payload) or snippet
 
 
 def leggi_tutte_le_email(username: str = "admin", limite: int = 10) -> list[dict]:
@@ -219,19 +181,7 @@ def invia_email_protetta(
         "username": user.username,
         "allegati": allegati,
     }
-    dec = _EMAIL_POLICY.evaluate(
-        PolicyRequest(
-            user=user,
-            agent_name=agent_name,
-            tool_name="gmail_send_email",
-            action_type="external_send",
-            params=params,
-            delegation_chain=[agent_name],
-        )
-    )
-    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else approved
-    return execute_with_policy(
-        engine=_EMAIL_POLICY,
+    return run_protected_tool(
         user=user,
         agent_name=agent_name,
         tool_name="gmail_send_email",
@@ -244,10 +194,9 @@ def invia_email_protetta(
             allegati=kw.get("allegati"),
         ),
         params=params,
-        approved=eff_approved,
-        log_fn=registra_evento_sicurezza,
-        dlp_fn=ispeziona_output_dlp,
+        approved=approved,
     )
+
 
 def segna_email_come_letta(msg_id: str, username: str = "admin") -> bool:
     """Rimuove l'etichetta UNREAD su Gmail per evitare doppie elaborazioni."""

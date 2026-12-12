@@ -1,20 +1,18 @@
+"""Invoice management, Italian amount parsing, and policy-enforced billing tool wrappers."""
+
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import datetime, timedelta
-from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal
 
 from src.core.auth import CurrentUser
-from src.core.database import aggiorna_profilo_crm, registra_evento_sicurezza
-from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
-from src.core.policy_pep import execute_with_policy
-from src.core.security_guard import ispeziona_output_dlp
+from src.core.db import aggiorna_profilo_crm, ensure_fatture_table
+from src.core.db import connection as db_conn
+from src.tools._policy import run_protected_tool
 
 DirezioneFattura = Literal["ENTRATA", "USCITA"]
-
-DB_FATTURE_PATH = Path(__file__).resolve().parents[2] / "fatture.db"
-_BILLING_POLICY = PolicyEngine()
 
 DATI_AZIENDALI = {
     "ragione_sociale": "SupervisorHQ S.r.l.",
@@ -23,6 +21,27 @@ DATI_AZIENDALI = {
     "banca": "Intesa Sanpaolo",
     "iban": "IT60X0542811101000000123456",
 }
+
+_IT_THOUSANDS_ONLY_RE = re.compile(r"^-?\d{1,3}(?:\.\d{3})+$")
+
+
+def parse_italian_amount(raw: str | float | int) -> float:
+    """Parse numeric amounts formatted in Italian or standard notation (e.g. '€ 1.200,50', '500,00', '1200.50')."""
+    if isinstance(raw, (int, float)):
+        return float(raw)
+
+    cleaned = str(raw).replace("€", "").replace("EUR", "").replace(" ", "").strip()
+    if "," in cleaned and "." in cleaned:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    elif "," in cleaned:
+        cleaned = cleaned.replace(",", ".")
+    elif _IT_THOUSANDS_ONLY_RE.match(cleaned):
+        cleaned = cleaned.replace(".", "")
+
+    return float(cleaned)
 
 
 def _normalizza_direzione(direzione: str | None) -> DirezioneFattura:
@@ -33,42 +52,9 @@ def _normalizza_direzione(direzione: str | None) -> DirezioneFattura:
 
 
 def _connetti_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_FATTURE_PATH, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000;")
-    _assicura_tabella_fatture(conn)
+    conn = db_conn.get_connection()
+    ensure_fatture_table(conn)
     return conn
-
-
-def _assicura_tabella_fatture(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS fatture (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            numero_fattura TEXT UNIQUE NOT NULL,
-            importo REAL NOT NULL,
-            stato TEXT NOT NULL DEFAULT 'DA_PAGARE',
-            direzione TEXT NOT NULL DEFAULT 'USCITA',
-            email_cliente TEXT,
-            creato_da TEXT,
-            descrizione TEXT,
-            data_emissione TEXT,
-            data_scadenza TEXT
-        )
-        """
-    )
-    colonne = {r[1] for r in conn.execute("PRAGMA table_info(fatture)").fetchall()}
-    for col_name, col_def in (
-        ("direzione", "TEXT NOT NULL DEFAULT 'USCITA'"),
-        ("email_cliente", "TEXT"),
-        ("creato_da", "TEXT"),
-        ("descrizione", "TEXT"),
-        ("data_emissione", "TEXT"),
-        ("data_scadenza", "TEXT"),
-    ):
-        if col_name not in colonne:
-            conn.execute(f"ALTER TABLE fatture ADD COLUMN {col_name} {col_def}")
-    conn.commit()
 
 
 def ottieni_dati_bonifico(numero_fattura: str | None = None) -> str:
@@ -143,6 +129,14 @@ def lista_fatture_per_stato(
         return [dict(r) for r in rows]
     finally:
         conn.close()
+
+
+def ottieni_tutte_le_fatture(
+    direzione: str | None = None,
+    email_richiedente: str | None = None,
+) -> list[dict]:
+    """Return all invoices with optional direction and requester filters."""
+    return lista_fatture_per_stato(stato=None, direzione=direzione, email_richiedente=email_richiedente)
 
 
 def emetti_nuova_fattura(
@@ -232,6 +226,23 @@ def emetti_nuova_fattura(
     }
 
 
+def crea_nuova_fattura(
+    importo: float,
+    email_cliente: str | None = None,
+    direzione: str = "USCITA",
+    creato_da: str | None = None,
+    descrizione: str | None = None,
+) -> str:
+    """Create a new invoice and return its generated invoice number."""
+    return emetti_nuova_fattura(
+        importo=importo,
+        email_cliente=email_cliente,
+        direzione=direzione,
+        creato_da=creato_da,
+        descrizione=descrizione,
+    )["numero_fattura"]
+
+
 def registra_pagamento_fattura(numero_fattura: str, importo_pagato: float) -> str:
     """Verifica l'importo e registra il saldo (incasso per USCITA / pagamento per ENTRATA)."""
     fattura = cerca_fattura(numero_fattura)
@@ -268,39 +279,9 @@ def registra_pagamento_fattura(numero_fattura: str, importo_pagato: float) -> st
         conn.close()
 
 
-# ==========================================
-# COMPATIBILITÀ PER ROUTER & DASHBOARD
-# ==========================================
-def ottieni_tutte_le_fatture(
-    direzione: str | None = None,
-    email_richiedente: str | None = None,
-) -> list[dict]:
-    """Restituisce le fatture con filtri opzionali su direzione (`ENTRATA`/`USCITA`) e richiedente."""
-    return lista_fatture_per_stato(stato=None, direzione=direzione, email_richiedente=email_richiedente)
-
-
-def crea_nuova_fattura(
-    importo: float,
-    email_cliente: str | None = None,
-    direzione: str = "USCITA",
-    creato_da: str | None = None,
-    descrizione: str | None = None,
-) -> str:
-    """Wrapper usato dai router: restituisce il numero fattura generato."""
-    nuova = emetti_nuova_fattura(
-        importo=importo,
-        email_cliente=email_cliente,
-        direzione=direzione,
-        creato_da=creato_da,
-        descrizione=descrizione,
-    )
-    return nuova["numero_fattura"]
-
-
 def gestisci_pagamento(numero_fattura: str, importo_pagato: str | float) -> str:
-    """Wrapper usato dai router: converte l'importo da stringa (es. '500,00') a float."""
-    valore_pulito = str(importo_pagato).replace("€", "").replace(" ", "").replace(",", ".")
-    return registra_pagamento_fattura(numero_fattura, float(valore_pulito))
+    """Parse Italian/standard formatted amount strings (e.g. '1.200,00') and settle the invoice."""
+    return registra_pagamento_fattura(numero_fattura, parse_italian_amount(importo_pagato))
 
 
 def aggiorna_fattura(
@@ -366,51 +347,13 @@ def elimina_fattura(numero_fattura: str) -> bool:
         conn.close()
 
 
-# ==========================================
-# WRAPPER PROTETTI VIA POLICY ENGINE + PEP
-# ==========================================
-def _esegui_billing_protetto(
-    *,
-    user: CurrentUser,
-    agent_name: str,
-    tool_name: str,
-    action_type: str,
-    tool_fn,
-    params: dict,
-    approved: bool = False,
-):
-    dec = _BILLING_POLICY.evaluate(
-        PolicyRequest(
-            user=user,
-            agent_name=agent_name,
-            tool_name=tool_name,
-            action_type=action_type,
-            params=params,
-            delegation_chain=[agent_name],
-        )
-    )
-    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else approved
-    return execute_with_policy(
-        engine=_BILLING_POLICY,
-        user=user,
-        agent_name=agent_name,
-        tool_name=tool_name,
-        action_type=action_type,
-        tool_fn=tool_fn,
-        params=params,
-        approved=eff_approved,
-        log_fn=registra_evento_sicurezza,
-        dlp_fn=ispeziona_output_dlp,
-    )
-
-
 def cerca_fattura_protetta(
     numero_fattura: str,
     *,
     user: CurrentUser,
     agent_name: str = "Contabilita",
 ) -> dict | None:
-    return _esegui_billing_protetto(
+    return run_protected_tool(
         user=user,
         agent_name=agent_name,
         tool_name="docs_read",
@@ -433,7 +376,7 @@ def emetti_nuova_fattura_protetta(
 ) -> dict:
     richiedente = (email_cliente or user.username).strip()
     dir_norm = _normalizza_direzione(direzione)
-    return _esegui_billing_protetto(
+    return run_protected_tool(
         user=user,
         agent_name=agent_name,
         tool_name="invoice_create_or_update",
@@ -463,7 +406,7 @@ def registra_pagamento_fattura_protetta(
     agent_name: str = "Contabilita",
     approved: bool = False,
 ) -> str:
-    return _esegui_billing_protetto(
+    return run_protected_tool(
         user=user,
         agent_name=agent_name,
         tool_name="invoice_create_or_update",
@@ -481,7 +424,7 @@ def elimina_fattura_protetta(
     agent_name: str = "Contabilita",
     approved: bool = False,
 ) -> bool:
-    return _esegui_billing_protetto(
+    return run_protected_tool(
         user=user,
         agent_name=agent_name,
         tool_name="record_delete",

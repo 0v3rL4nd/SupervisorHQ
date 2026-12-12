@@ -1,22 +1,93 @@
+/**
+ * Admin employee directory, role/department assignments, and user lifecycle panel (XSS-safe DOM rendering).
+ */
+
 import {
     aggiornaAssegnazioniUtente,
     creaUtenteAdmin,
     eliminaUtenteAdmin,
     fetchUtentiAdmin,
-} from "./api.js";
-import { getCurrentCaps } from "./capabilities_ui.js";
+} from './api.js';
+import { el, renderMessage } from './dom.js';
+import { getCurrentCaps } from './session.js';
+import { handleAdminError } from './admin_state.js';
 
 const REPARTI_DISPONIBILI = [
-    "Direzione",
-    "Amministrazione",
-    "Commerciale",
-    "Assistenza Tecnica",
-    "Segreteria",
-    "Sicurezza",
+    'Direzione',
+    'Amministrazione',
+    'Commerciale',
+    'Assistenza Tecnica',
+    'Segreteria',
+    'Sicurezza',
 ];
 
+const RUOLI_DISPONIBILI = ['operatore', 'manager', 'admin'];
+
+function buildSelect(options, className, id = null) {
+    const select = el('select', { className, ...(id ? { id } : {}) });
+    options.forEach((opt) => {
+        select.appendChild(el('option', { value: opt, textContent: opt }));
+    });
+    return select;
+}
+
+function buildCreateUserSection(onReload) {
+    const inUser = el('input', {
+        type: 'text',
+        id: 'new_emp_user',
+        placeholder: 'Username (es. luca.neri)',
+        className: 'input-compact',
+    });
+    const inName = el('input', {
+        type: 'text',
+        id: 'new_emp_name',
+        placeholder: 'Nome completo (es. Luca Neri)',
+    });
+    const inPass = el('input', {
+        type: 'password',
+        id: 'new_emp_pass',
+        placeholder: 'Password (min. 8 car.)',
+        className: 'input-compact',
+    });
+    const selRole = buildSelect(RUOLI_DISPONIBILI, 'select-compact', 'new_emp_role');
+    const selDept = buildSelect(REPARTI_DISPONIBILI, 'select-compact', 'new_emp_dept');
+
+    const btnCreate = el('button', {
+        type: 'button',
+        id: 'btn_create_emp',
+        className: 'btn btn-primary btn-sm btn-shrink',
+        textContent: '+ Crea Utente',
+        onClick: async () => {
+            const username = inUser.value.trim();
+            const nome_completo = inName.value.trim();
+            const password = inPass.value.trim();
+            const ruolo = selRole.value;
+            const reparto = selDept.value;
+
+            if (!username || !password) {
+                alert('Inserisci username e password (almeno 8 caratteri).');
+                return;
+            }
+            try {
+                await creaUtenteAdmin({ username, nome_completo, password, ruolo, reparto });
+                await onReload();
+            } catch (err) {
+                if (handleAdminError(err)) return;
+                alert(`Errore creazione utente: ${err.message}`);
+            }
+        },
+    });
+
+    return el(
+        'div',
+        { className: 'upload-zone', style: { marginBottom: '18px' } },
+        el('h3', { className: 'small-heading', textContent: 'Crea Nuovo Dipendente' }),
+        el('div', { className: 'form-row', style: { marginBottom: '0' } }, inUser, inName, inPass, selRole, selDept, btnCreate)
+    );
+}
+
 export async function caricaPannelloAdminUtenti() {
-    const container = document.getElementById("admin-users-container");
+    const container = document.getElementById('admin-users-container');
     if (!container) return;
 
     const currentCaps = getCurrentCaps();
@@ -24,157 +95,121 @@ export async function caricaPannelloAdminUtenti() {
     try {
         const res = await fetchUtentiAdmin();
         const utenti = res.dati || [];
+        const createSection = buildCreateUserSection(caricaPannelloAdminUtenti);
 
-        const formHtml = `
-            <div class="upload-zone" style="margin-bottom: 18px;">
-                <h3 class="small-heading">Crea Nuovo Dipendente</h3>
-                <div class="form-row" style="margin-bottom: 0;">
-                    <input type="text" id="new_emp_user" placeholder="Username (es. luca.neri)" class="input-compact">
-                    <input type="text" id="new_emp_name" placeholder="Nome completo (es. Luca Neri)">
-                    <input type="password" id="new_emp_pass" placeholder="Password (min. 8 car.)" class="input-compact">
-                    <select id="new_emp_role" class="select-compact">
-                        <option value="operatore">operatore</option>
-                        <option value="manager">manager</option>
-                        <option value="admin">admin</option>
-                    </select>
-                    <select id="new_emp_dept" class="select-compact">
-                        ${REPARTI_DISPONIBILI.map((r) => `<option value="${r}">${r}</option>`).join("")}
-                    </select>
-                    <button type="button" id="btn_create_emp" class="btn btn-primary btn-sm btn-shrink">+ Crea Utente</button>
-                </div>
-            </div>
-        `;
+        if (!utenti.length) {
+            container.replaceChildren(
+                createSection,
+                el('p', { className: 'table-empty', textContent: 'Nessun dipendente registrato.' })
+            );
+            return;
+        }
 
-        const tableHtml = !utenti.length
-            ? '<p class="table-empty">Nessun dipendente registrato.</p>'
-            : `
-            <table class="data-table">
-                <thead>
-                    <tr>
-                        <th>Utente</th>
-                        <th>Nome</th>
-                        <th>Assegnazioni (Ruolo · Reparto)</th>
-                        <th>Aggiungi Ruolo</th>
-                        <th>Account</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    ${utenti
-                        .map((u) => {
-                            const isSelf = (u.username || "").toLowerCase() === (currentCaps.username || "").toLowerCase();
-                            const tags = (u.assegnazioni || [])
-                                .map(
-                                    (a, idx) => `
-                                    <span class="badge role-badge">
-                                        ${a.ruolo} · ${a.reparto}
-                                        <button type="button" class="btn-remove-role" data-user="${u.username}" data-idx="${idx}" title="Rimuovi ruolo">×</button>
-                                    </span>`
-                                )
-                                .join(" ");
+        const thead = el(
+            'thead',
+            {},
+            el(
+                'tr',
+                {},
+                el('th', { textContent: 'Utente' }),
+                el('th', { textContent: 'Nome' }),
+                el('th', { textContent: 'Assegnazioni (Ruolo · Reparto)' }),
+                el('th', { textContent: 'Aggiungi Ruolo' }),
+                el('th', { textContent: 'Account' })
+            )
+        );
 
-                            return `
-                                <tr data-username="${u.username}">
-                                    <td><strong>${u.username}</strong></td>
-                                    <td>${u.nome_completo || "-"}</td>
-                                    <td>${tags}</td>
-                                    <td>
-                                        <div class="toolbar-inline">
-                                            <select class="sel-ruolo select-compact">
-                                                <option value="operatore">operatore</option>
-                                                <option value="manager">manager</option>
-                                                <option value="admin">admin</option>
-                                            </select>
-                                            <select class="sel-reparto select-compact">
-                                                ${REPARTI_DISPONIBILI.map((r) => `<option value="${r}">${r}</option>`).join("")}
-                                            </select>
-                                            <button type="button" class="btn btn-primary btn-sm btn-add-role" data-user="${u.username}">+ Aggiungi</button>
-                                        </div>
-                                    </td>
-                                    <td>
-                                        ${
-                                            isSelf
-                                                ? '<span class="text-muted small-text">Account attivo</span>'
-                                                : `<button type="button" class="btn btn-danger btn-sm btn-del-user" data-user="${u.username}">Elimina</button>`
-                                        }
-                                    </td>
-                                </tr>`;
-                        })
-                        .join("")}
-                </tbody>
-            </table>
-        `;
+        const tbody = el('tbody');
+        utenti.forEach((u) => {
+            const uname = u.username || '';
+            const assegnazioni = u.assegnazioni || [];
+            const isSelf = uname.toLowerCase() === (currentCaps.username || '').toLowerCase();
 
-        container.innerHTML = formHtml + tableHtml;
+            const tdUser = el('td', {}, el('strong', { textContent: uname }));
+            const tdName = el('td', { textContent: u.nome_completo || '-' });
 
-        document.getElementById("btn_create_emp")?.addEventListener("click", async () => {
-            const username = document.getElementById("new_emp_user").value.trim();
-            const nome_completo = document.getElementById("new_emp_name").value.trim();
-            const password = document.getElementById("new_emp_pass").value.trim();
-            const ruolo = document.getElementById("new_emp_role").value;
-            const reparto = document.getElementById("new_emp_dept").value;
+            const tdTags = el('td');
+            assegnazioni.forEach((a, idx) => {
+                const btnRemove = el('button', {
+                    type: 'button',
+                    className: 'btn-remove-role',
+                    title: 'Rimuovi ruolo',
+                    textContent: '×',
+                    onClick: async () => {
+                        if (assegnazioni.length <= 1) {
+                            alert('Ogni dipendente deve avere almeno una assegnazione attiva.');
+                            return;
+                        }
+                        const nuove = assegnazioni.filter((_, i) => i !== idx);
+                        try {
+                            await aggiornaAssegnazioniUtente(uname, nuove);
+                            await caricaPannelloAdminUtenti();
+                        } catch (err) {
+                            if (handleAdminError(err)) return;
+                            alert(`Errore rimozione ruolo: ${err.message}`);
+                        }
+                    },
+                });
+                const badge = el(
+                    'span',
+                    { className: 'badge role-badge' },
+                    `${a.ruolo} · ${a.reparto} `,
+                    btnRemove
+                );
+                tdTags.append(badge, document.createTextNode(' '));
+            });
 
-            if (!username || !password) {
-                alert("Inserisci username e password (almeno 8 caratteri).");
-                return;
+            const selRuolo = buildSelect(RUOLI_DISPONIBILI, 'sel-ruolo select-compact');
+            const selReparto = buildSelect(REPARTI_DISPONIBILI, 'sel-reparto select-compact');
+            const btnAdd = el('button', {
+                type: 'button',
+                className: 'btn btn-primary btn-sm btn-add-role',
+                textContent: '+ Aggiungi',
+                onClick: async () => {
+                    const nuove = [...assegnazioni, { ruolo: selRuolo.value, reparto: selReparto.value }];
+                    try {
+                        await aggiornaAssegnazioniUtente(uname, nuove);
+                        await caricaPannelloAdminUtenti();
+                    } catch (err) {
+                        if (handleAdminError(err)) return;
+                        alert(`Errore aggiornamento ruoli: ${err.message}`);
+                    }
+                },
+            });
+            const tdAdd = el('td', {}, el('div', { className: 'toolbar-inline' }, selRuolo, selReparto, btnAdd));
+
+            const tdAccount = el('td');
+            if (isSelf) {
+                tdAccount.appendChild(el('span', { className: 'text-muted small-text', textContent: 'Account attivo' }));
+            } else {
+                tdAccount.appendChild(
+                    el('button', {
+                        type: 'button',
+                        className: 'btn btn-danger btn-sm btn-del-user',
+                        textContent: 'Elimina',
+                        onClick: async () => {
+                            if (!confirm(`Eliminare definitivamente l'account "${uname}" e revocare le sue sessioni?`)) return;
+                            try {
+                                await eliminaUtenteAdmin(uname);
+                                await caricaPannelloAdminUtenti();
+                            } catch (err) {
+                                if (handleAdminError(err)) return;
+                                alert(`Errore eliminazione utente: ${err.message}`);
+                            }
+                        },
+                    })
+                );
             }
-            try {
-                await creaUtenteAdmin({ username, nome_completo, password, ruolo, reparto });
-                await caricaPannelloAdminUtenti();
-            } catch (err) {
-                alert(`Errore creazione utente: ${err.message}`);
-            }
+
+            tbody.appendChild(
+                el('tr', { dataset: { username: uname } }, tdUser, tdName, tdTags, tdAdd, tdAccount)
+            );
         });
 
-        const mappaUtenti = Object.fromEntries(utenti.map((u) => [u.username, u.assegnazioni || []]));
-
-        container.querySelectorAll(".btn-add-role").forEach((btn) => {
-            btn.addEventListener("click", async () => {
-                const uname = btn.dataset.user;
-                const row = btn.closest("tr");
-                const ruolo = row.querySelector(".sel-ruolo").value;
-                const reparto = row.querySelector(".sel-reparto").value;
-                const nuove = [...(mappaUtenti[uname] || []), { ruolo, reparto }];
-                try {
-                    await aggiornaAssegnazioniUtente(uname, nuove);
-                    await caricaPannelloAdminUtenti();
-                } catch (err) {
-                    alert(`Errore aggiornamento ruoli: ${err.message}`);
-                }
-            });
-        });
-
-        container.querySelectorAll(".btn-remove-role").forEach((btn) => {
-            btn.addEventListener("click", async () => {
-                const uname = btn.dataset.user;
-                const idx = Number(btn.dataset.idx);
-                const correnti = mappaUtenti[uname] || [];
-                if (correnti.length <= 1) {
-                    alert("Ogni dipendente deve avere almeno una assegnazione attiva.");
-                    return;
-                }
-                const nuove = correnti.filter((_, i) => i !== idx);
-                try {
-                    await aggiornaAssegnazioniUtente(uname, nuove);
-                    await caricaPannelloAdminUtenti();
-                } catch (err) {
-                    alert(`Errore rimozione ruolo: ${err.message}`);
-                }
-            });
-        });
-
-        container.querySelectorAll(".btn-del-user").forEach((btn) => {
-            btn.addEventListener("click", async () => {
-                const uname = btn.dataset.user;
-                if (!confirm(`Eliminare definitivamente l'account "${uname}" e revocare le sue sessioni?`)) return;
-                try {
-                    await eliminaUtenteAdmin(uname);
-                    await caricaPannelloAdminUtenti();
-                } catch (err) {
-                    alert(`Errore eliminazione utente: ${err.message}`);
-                }
-            });
-        });
+        const table = el('table', { className: 'data-table' }, thead, tbody);
+        container.replaceChildren(createSection, table);
     } catch (err) {
-        container.innerHTML = `<p class="text-err">Errore caricamento utenti: ${err.message}</p>`;
+        if (handleAdminError(err)) return;
+        renderMessage(container, `Errore caricamento utenti: ${err.message}`, 'text-err');
     }
 }

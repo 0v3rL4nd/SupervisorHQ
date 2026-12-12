@@ -3,8 +3,7 @@ from __future__ import annotations
 import uuid
 from typing import Any, Callable
 
-from src.core.database import registra_evento_sicurezza
-from src.core.db.memory_repo import salva_stato_blackboard
+from src.core.db import registra_evento_sicurezza, salva_stato_blackboard
 
 AGENTI_REGISTRATI = {
     "AGENTE_COMMERCIALE",
@@ -171,6 +170,7 @@ class BlackboardCollaborativa:
             contributi=self.contributi,
             delegation_chain=self.delegation_chain,
             iterazioni=self.iterazioni,
+            obiettivo_globale=self.obiettivo_globale,
         )
         return self.snapshot()
 
@@ -227,5 +227,6 @@ def registra_flusso_su_blackboard(
         contributi=bb.contributi,
         delegation_chain=bb.delegation_chain,
         iterazioni=bb.iterazioni,
+        obiettivo_globale=bb.obiettivo_globale,
     )
     return bb.snapshot()

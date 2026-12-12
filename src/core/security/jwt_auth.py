@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -9,20 +8,20 @@ import jwt
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from src.core.auth import normalizza_ruolo
-from src.core.database import is_sessione_revocata, registra_sessione_jwt
-
-RUOLI_DIPENDENTI_VALIDI = {"admin", "manager", "operatore"}
-
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "chiave_super_segreta_supervisorhq_2026")
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60
+from src.core.config import (
+    ACCESS_TOKEN_EXPIRE_MINUTES,
+    JWT_ALGORITHM as ALGORITHM,
+    JWT_SECRET_KEY as SECRET_KEY,
+    VALID_ROLES as RUOLI_DIPENDENTI_VALIDI,
+    normalize_role,
+)
+from src.core.db.security_repo import is_sessione_revocata, registra_sessione_jwt
 
 security_scheme = HTTPBearer(auto_error=False)
 
 
 def crea_token(username: str, ruolo: str, ip_address: str = "unknown") -> str:
-    """Genera un token JWT firmato con jti univoco e registra la sessione attiva su SQLite."""
+    """Generate a signed JWT with unique jti and register the active session in SQLite."""
     scadenza = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     jti = uuid.uuid4().hex
     payload = {
@@ -46,8 +45,8 @@ def estrai_payload_token(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
 ) -> Optional[dict]:
     """
-    Decodifica il JWT, verifica firma/scadenza e controlla che il `jti`
-    non sia stato revocato dal SOC o tramite logout.
+    Decode JWT, validate signature/expiration, and verify that the jti
+    has not been revoked via logout or SOC revocation.
     """
     if credentials is None:
         return None
@@ -66,7 +65,7 @@ def estrai_payload_token(
 
     username = payload.get("sub")
     ruolo_raw = payload.get("ruolo") or payload.get("role")
-    ruolo_norm = normalizza_ruolo(ruolo_raw)
+    ruolo_norm = normalize_role(ruolo_raw)
 
     if not username or ruolo_norm not in RUOLI_DIPENDENTI_VALIDI:
         raise HTTPException(
@@ -77,8 +76,8 @@ def estrai_payload_token(
     return payload
 
 
-def verifica_admin(payload: Optional[dict] = Depends(estrai_payload_token)) -> str:
-    """Restituisce lo username del dipendente autenticato dopo aver verificato JWT e stato revoca."""
+def get_current_username(payload: Optional[dict] = Depends(estrai_payload_token)) -> str:
+    """Return the authenticated employee username after verifying JWT and revocation status."""
     if not payload:
         raise HTTPException(status_code=401, detail="Autenticazione richiesta.")
     return str(payload["sub"])

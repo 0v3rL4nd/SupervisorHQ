@@ -1,32 +1,67 @@
+"""FastAPI application entrypoint with lifespan lifecycle, idempotency, security headers, and global handlers."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
 import hashlib
 import json
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from src.api.deps import STATIC_DIR
+from src.api.deps import STATIC_DIR, get_office_graph
 from src.api.routers import (
     auth,
     catalog_billing,
-    inbox_chat,
-    minutes_docs,
+    chat_collab,
+    crm,
+    documents,
+    inbox,
+    jobs,
+    minutes,
+    policy,
     public_portal,
-    security_admin,
+    security_soc,
     tickets,
+    users,
 )
-from src.core.async_jobs import leggi_risposta_idempotente, salva_risposta_idempotente
-from src.core.security import verifica_admin
+from src.core.db import inizializza_database
+from src.core.idempotency import leggi_risposta_idempotente, salva_risposta_idempotente
+from src.core.job_queue import stop_worker_job
+from src.core.policy_engine import sincronizza_policy_matrix_db
+from src.core.security import get_current_username
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initialize SQLite schema, policy matrix, and LangGraph on startup; stop job worker on shutdown."""
+    inizializza_database()
+    sincronizza_policy_matrix_db()
+    get_office_graph()
+    try:
+        yield
+    finally:
+        stop_worker_job()
+
 
 app = FastAPI(
     title="SupervisorHQ API",
     description="Microservizio multi-agente per l'automazione dell'ufficio.",
     version="1.0.0",
+    lifespan=lifespan,
 )
+
+
+@app.exception_handler(PermissionError)
+async def handle_permission_error(_request: Request, exc: PermissionError):
+    """Map unhandled domain PermissionError exceptions consistently to HTTP 403 Forbidden."""
+    return JSONResponse(status_code=403, content={"detail": str(exc)})
 
 
 @app.middleware("http")
 async def gestisci_idempotency_key(request: Request, call_next):
-    """Previene duplicazioni su POST/PUT critici quando il client invia `Idempotency-Key`."""
+    """Prevent duplicate mutations on POST/PUT requests carrying an `Idempotency-Key` header."""
     idem_key = (request.headers.get("Idempotency-Key") or "").strip()
     if not idem_key or request.method not in {"POST", "PUT"}:
         return await call_next(request)
@@ -63,7 +98,7 @@ async def gestisci_idempotency_key(request: Request, call_next):
 
 @app.middleware("http")
 async def aggiungi_security_headers(request: Request, call_next):
-    """Applica gli HTTP Security Headers standard OWASP a tutte le risposte."""
+    """Attach standard OWASP HTTP security headers to all responses."""
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
@@ -81,13 +116,19 @@ async def aggiungi_security_headers(request: Request, call_next):
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-# Registrazione router modulari
+# Domain-scoped API routers
 app.include_router(public_portal.router)
 app.include_router(auth.router)
 app.include_router(catalog_billing.router)
 app.include_router(tickets.router)
-app.include_router(inbox_chat.router)
-app.include_router(minutes_docs.router)
-app.include_router(security_admin.router)
+app.include_router(inbox.router)
+app.include_router(chat_collab.router)
+app.include_router(crm.router)
+app.include_router(minutes.router)
+app.include_router(documents.router)
+app.include_router(users.router)
+app.include_router(policy.router)
+app.include_router(security_soc.router)
+app.include_router(jobs.router)
 
-__all__ = ["app", "verifica_admin"]
+__all__ = ["app", "get_current_username"]

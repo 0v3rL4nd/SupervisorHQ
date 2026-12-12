@@ -12,16 +12,14 @@ from src.core.llm_router import genera_embedding_llm
 from pydantic import BaseModel
 
 from src.core.auth import CurrentUser
-from src.core.database import (
+from src.core.db import (
     get_connection,
     imposta_acl_documento,
-    ottieni_acl_documento,
     registra_evento_sicurezza,
-    utente_puo_leggere_documento,
 )
-from src.core.security_guard import analizza_sicurezza_testo
+from src.core.config import VALID_ROLES as RUOLI_VALIDI
+from src.core.security import analizza_sicurezza_testo
 
-RUOLI_VALIDI = {"admin", "manager", "operatore"}
 CLASSIFICAZIONI_VALIDE = {"PUBBLICO", "INTERNO", "RISERVATO", "CONFIDENZIALE"}
 EMBEDDING_MODEL_DEFAULT = "nomic-embed-text"
 
@@ -353,6 +351,19 @@ def recupera_contesto_rbac(
             """
         ).fetchall()
 
+        # Batch-load explicit per-document ACL rules once on the open connection
+        acl_by_filename: dict[str, tuple[set[str], set[str]]] = {}
+        try:
+            acl_rows = conn.execute(
+                "SELECT filename, reparti_autorizzati_json, ruoli_autorizzati_json FROM documenti_acl"
+            ).fetchall()
+            for r in acl_rows:
+                reparti_set = {x.strip().lower() for x in json.loads(r["reparti_autorizzati_json"] or "[]") if x}
+                ruoli_set = {x.strip().lower() for x in json.loads(r["ruoli_autorizzati_json"] or "[]") if x}
+                acl_by_filename[r["filename"]] = (reparti_set, ruoli_set)
+        except sqlite3.OperationalError:
+            pass
+
         doc_consentiti: dict[int, sqlite3.Row] = {}
         documenti_filtrati_via = 0
         for d in docs:
@@ -360,14 +371,22 @@ def recupera_contesto_rbac(
             depts = json.loads(d["allowed_departments_json"] or "[]")
             ok_kb = utente_ha_accesso_documento(user, roles, depts)
 
-            # Verifica aggiuntiva su `documenti_acl` se esiste una regola esplicita per il file
-            acl_db = ottieni_acl_documento(os.path.basename(d["nome_file"]))
+            # Additional check against `documenti_acl` when an explicit file rule exists
+            acl_entry = acl_by_filename.get(os.path.basename(d["nome_file"]))
             ok_acl = True
-            if acl_db is not None:
-                ok_acl, _ = utente_puo_leggere_documento(
-                    filename=os.path.basename(d["nome_file"]),
-                    assegnazioni=assegnazioni_user,
-                    is_admin=is_admin,
+            if acl_entry is not None and not is_admin:
+                reparti_ammessi, ruoli_ammessi = acl_entry
+                ok_acl = any(
+                    (
+                        (not reparti_ammessi)
+                        or ("tutti" in reparti_ammessi)
+                        or ((a.get("reparto") or "").strip().lower() in reparti_ammessi)
+                    )
+                    and (
+                        (not ruoli_ammessi)
+                        or ((a.get("ruolo") or "").strip().lower() in ruoli_ammessi)
+                    )
+                    for a in assegnazioni_user
                 )
 
             if ok_kb and ok_acl:
@@ -424,94 +443,4 @@ def recupera_contesto_rbac(
         )
 
     risultati.sort(key=lambda item: item.score, reverse=True)
-    return risultati[: max(1, top_k)]
-
-
-def recupera_contesto_rag(
-    *,
-    query: str,
-    user: CurrentUser,
-    top_k: int = 4,
-    embed_fn: Optional[Callable[[str], Optional[list[float]]]] = None,
-    log_fn: Callable[..., None] = registra_evento_sicurezza,
-) -> list[RagChunkResult]:
-    """Alias retrocompatibile di `recupera_contesto_rbac`."""
-    return recupera_contesto_rbac(
-        query=query,
-        user=user,
-        top_k=top_k,
-        embed_fn=embed_fn,
-        log_fn=log_fn,
-    )
-
-
-def verifica_accesso_documento_rag(
-    source_path: str,
-    username: str,
-    assegnazioni: list[dict[str, str]],
-    is_admin: bool = False,
-) -> tuple[bool, str]:
-    """
-    Verifica l'ACL granulare del singolo documento prima che i suoi chunk
-    vengano inclusi nel contesto dell'LLM. Registra nel Mini-SIEM eventuali accessi negati.
-    """
-    filename = os.path.basename((source_path or "").strip())
-    if not filename:
-        return False, "Sorgente documento non identificabile."
-
-    consentito, motivo = utente_puo_leggere_documento(
-        filename=filename,
-        assegnazioni=assegnazioni,
-        is_admin=is_admin,
-    )
-    if not consentito:
-        registra_evento_sicurezza(
-            modulo="RAG_ACL",
-            livello_rischio="MEDIO",
-            azione="DOCUMENT_ACL_DENIED",
-            dettaglio=motivo,
-            utente_o_mittente=username or "anonimo",
-            contesto=filename,
-        )
-    return consentito, motivo
-
-
-def filtra_chunk_per_acl(
-    chunks: list[dict[str, Any]],
-    username: str,
-    assegnazioni: list[dict[str, str]],
-    is_admin: bool = False,
-) -> list[dict[str, Any]]:
-    """
-    Filtra una lista di chunk recuperati dal retriever scartando quelli provenienti
-    da documenti per cui l'utente/agente non possiede i permessi di reparto o ruolo.
-    Supporta sia dict con chiave 'source'/'filename' sia oggetti Document LangChain.
-    """
-    if is_admin:
-        return chunks
-
-    ammessi: list[dict[str, Any]] = []
-    cache_permessi: dict[str, bool] = {}
-
-    for item in chunks:
-        if isinstance(item, dict):
-            meta = item.get("metadata") or {}
-            src = item.get("source") or item.get("filename") or meta.get("source") or ""
-        else:
-            meta = getattr(item, "metadata", {}) or {}
-            src = meta.get("source") or meta.get("filename") or ""
-
-        fname = os.path.basename(str(src).strip())
-        if fname not in cache_permessi:
-            ok, _ = verifica_accesso_documento_rag(
-                source_path=fname,
-                username=username,
-                assegnazioni=assegnazioni,
-                is_admin=is_admin,
-            )
-            cache_permessi[fname] = ok
-
-        if cache_permessi[fname]:
-            ammessi.append(item)
-
-    return ammessi
+    return risultati[: max(1, top_k)]

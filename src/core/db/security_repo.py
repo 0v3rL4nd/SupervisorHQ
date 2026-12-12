@@ -6,7 +6,8 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from src.core.db.connection import TZ_ROME, get_connection
+from src.core.config import LOCKOUT_MINUTES, MAX_FAILED_ATTEMPTS, TZ_ROME
+from src.core.db import connection as db_conn
 
 
 def _assicura_tabelle_soc(conn: sqlite3.Connection) -> None:
@@ -39,7 +40,7 @@ def _assicura_tabelle_soc(conn: sqlite3.Connection) -> None:
 
 
 # ==============================================================================
-# MINI-SIEM: AUDIT LOG DI SICUREZZA & TICKET
+# MINI-SIEM: SECURITY AUDIT LOG
 # ==============================================================================
 def registra_evento_sicurezza(
     modulo: str,
@@ -52,7 +53,7 @@ def registra_evento_sicurezza(
     """Scrive un evento persistente nella tabella `security_audit_log` (fail-safe in caso di errore I/O)."""
     try:
         ts = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
-        with get_connection() as conn:
+        with db_conn.get_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO security_audit_log
@@ -75,7 +76,7 @@ def registra_evento_sicurezza(
 
 
 def lista_eventi_sicurezza(limite: int = 50) -> list[dict]:
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         rows = conn.execute(
             """
             SELECT id, timestamp, modulo, livello_rischio, azione,
@@ -90,7 +91,7 @@ def lista_eventi_sicurezza(limite: int = 50) -> list[dict]:
 
 
 def statistiche_sicurezza() -> dict:
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         totale = conn.execute("SELECT COUNT(*) FROM security_audit_log").fetchone()[0]
         alto = conn.execute(
             "SELECT COUNT(*) FROM security_audit_log WHERE livello_rischio IN ('ALTO', 'CRITICO')"
@@ -99,41 +100,21 @@ def statistiche_sicurezza() -> dict:
         return {"totale_eventi": totale, "rischio_alto": alto, "violazioni_dlp": dlp}
 
 
-def lista_tutti_ticket() -> list[dict[str, Any]]:
-    try:
-        with get_connection() as conn:
-            colonne = {r[1] for r in conn.execute("PRAGMA table_info(ticket)").fetchall()}
-            if not colonne:
-                return []
-            campi = [
-                c
-                for c in (
-                    "id",
-                    "codice_ticket",
-                    "email_cliente",
-                    "problema",
-                    "priorita",
-                    "stato",
-                    "data_creazione",
-                    "data_aggiornamento",
-                )
-                if c in colonne
-            ]
-            order_col = "id" if "id" in colonne else campi[0]
-            rows = conn.execute(f"SELECT {', '.join(campi)} FROM ticket ORDER BY {order_col} DESC").fetchall()
-            return [dict(row) for row in rows]
-    except sqlite3.OperationalError as e:
-        print(f"⚠️ [DB TICKET] Errore lettura tabella ticket: {e}")
-        return []
-
-
 # ==============================================================================
 # POLICY MATRIX DINAMICA SU SQLITE
 # ==============================================================================
+_POLICY_RULES_VERSION = 0
+
+
+def get_policy_rules_version() -> int:
+    """Return a monotonically increasing counter bumped on every policy_rules write."""
+    return _POLICY_RULES_VERSION
+
+
 def lista_policy_rules_db() -> list[dict[str, Any]]:
     """Restituisce tutte le regole salvate nella tabella `policy_rules`."""
     try:
-        with get_connection() as conn:
+        with db_conn.get_connection() as conn:
             rows = conn.execute(
                 """
                 SELECT tool_name, allowed_roles_json, allowed_agents_json,
@@ -173,9 +154,10 @@ def salva_policy_rule_db(
     updated_by: str = "sistema",
 ) -> None:
     """Inserisce o aggiorna una regola della Policy Matrix su SQLite."""
+    global _POLICY_RULES_VERSION
     ts = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
     depts_json = json.dumps(allowed_departments, ensure_ascii=False) if allowed_departments is not None else None
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         conn.execute(
             """
             INSERT INTO policy_rules
@@ -203,13 +185,16 @@ def salva_policy_rule_db(
             ),
         )
         conn.commit()
+    _POLICY_RULES_VERSION += 1
 
 
 def svuota_policy_rules_db() -> None:
     """Svuota `policy_rules` prima del ripristino alle regole di default."""
-    with get_connection() as conn:
+    global _POLICY_RULES_VERSION
+    with db_conn.get_connection() as conn:
         conn.execute("DELETE FROM policy_rules")
         conn.commit()
+    _POLICY_RULES_VERSION += 1
 
 
 # ==============================================================================
@@ -218,7 +203,7 @@ def svuota_policy_rules_db() -> None:
 def registra_sessione_jwt(jti: str, username: str, ip_address: str, expires_at_iso: str) -> None:
     """Registra una nuova sessione JWT attiva su SQLite."""
     now_str = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         _assicura_tabelle_soc(conn)
         conn.execute(
             """
@@ -236,7 +221,7 @@ def is_sessione_revocata(jti: str | None) -> bool:
     if not jti:
         return False
     try:
-        with get_connection() as conn:
+        with db_conn.get_connection() as conn:
             _assicura_tabelle_soc(conn)
             row = conn.execute(
                 "SELECT revoked FROM active_sessions WHERE jti = ?",
@@ -250,7 +235,7 @@ def is_sessione_revocata(jti: str | None) -> bool:
 def revoca_sessione_jwt(jti: str, revoked_by: str) -> bool:
     """Invalida immediatamente una singola sessione JWT."""
     now_str = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         _assicura_tabelle_soc(conn)
         cur = conn.execute(
             """
@@ -267,7 +252,7 @@ def revoca_sessione_jwt(jti: str, revoked_by: str) -> bool:
 def revoca_tutte_sessioni_utente(target_username: str, revoked_by: str, escludi_jti: str | None = None) -> int:
     """Invalida tutte le sessioni JWT attive di un utente."""
     now_str = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         _assicura_tabelle_soc(conn)
         if escludi_jti:
             cur = conn.execute(
@@ -294,7 +279,7 @@ def revoca_tutte_sessioni_utente(target_username: str, revoked_by: str, escludi_
 def lista_sessioni_attive() -> list[dict[str, Any]]:
     """Restituisce le sessioni JWT non revocate e non ancora scadute."""
     now_utc = datetime.now(ZoneInfo("UTC"))
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         _assicura_tabelle_soc(conn)
         rows = conn.execute(
             """
@@ -329,7 +314,7 @@ def verifica_stato_lockout(username: str) -> tuple[bool, int]:
         return False, 0
 
     now = datetime.now(TZ_ROME)
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         _assicura_tabelle_soc(conn)
         row = conn.execute(
             "SELECT failed_attempts, locked_until FROM account_lockouts WHERE LOWER(username) = ?",
@@ -360,8 +345,8 @@ def verifica_stato_lockout(username: str) -> tuple[bool, int]:
 def registra_tentativo_login_fallito(
     username: str,
     ip_address: str,
-    max_tentativi: int = 5,
-    durata_minuti: int = 15,
+    max_tentativi: int = MAX_FAILED_ATTEMPTS,
+    durata_minuti: int = LOCKOUT_MINUTES,
 ) -> tuple[int, bool, int]:
     """
     Incrementa il contatore dei login falliti per lo username.
@@ -371,7 +356,7 @@ def registra_tentativo_login_fallito(
     now = datetime.now(TZ_ROME)
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
 
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         _assicura_tabelle_soc(conn)
         row = conn.execute(
             "SELECT failed_attempts FROM account_lockouts WHERE LOWER(username) = ?",
@@ -403,7 +388,7 @@ def reset_lockout_account(username: str) -> bool:
     if not uname:
         return False
     now_str = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         _assicura_tabelle_soc(conn)
         cur = conn.execute(
             """
@@ -420,7 +405,7 @@ def reset_lockout_account(username: str) -> bool:
 def lista_account_bloccati() -> list[dict[str, Any]]:
     """Restituisce gli account bloccati o con tentativi falliti registrati."""
     now = datetime.now(TZ_ROME)
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         _assicura_tabelle_soc(conn)
         rows = conn.execute(
             """

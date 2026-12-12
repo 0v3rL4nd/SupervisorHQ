@@ -1,26 +1,28 @@
-import { gestisciSessioneScaduta } from './main.js';
+/**
+ * Admin workspace coordinator aggregating domain-specific frontend modules.
+ */
+
+import { notifySessionExpired } from './session.js';
 import { isModuloAbilitato, isUnauthorizedError, pulisciStatoAdminInMemoria } from './admin_state.js';
-import { collegaGoogle, inviaChatInterna, sincronizzaInbox, verificaStatoGoogle } from './admin_inbox_chat.js';
+import { collegaGoogle, sincronizzaInbox, verificaStatoGoogle } from './admin_inbox.js';
+import { caricaStoricoChatInterna, inviaChatInterna } from './admin_chat.js';
+import { caricaTicket, renderTicket } from './admin_tickets.js';
+import { caricaFatture, creaFattura, inizializzaFattureUI } from './admin_billing.js';
+import { caricaCatalogoAdmin, creaSoluzioneAdmin } from './admin_catalog.js';
 import {
-    caricaCatalogoAdmin,
-    caricaFatture,
-    caricaTicket,
-    creaFattura,
-    creaSoluzioneAdmin,
-    renderTicket,
-} from './admin_operations.js';
+    caricaDocumenti,
+    caricaNuovoDocumento,
+    reindicizzaKnowledgeBase,
+    renderDocumenti,
+} from './admin_documents.js';
 import {
     cambiaSottoVistaVerbali,
-    caricaDocumenti,
     caricaFileVerbale,
-    caricaNuovoDocumento,
     caricaVerbali,
     inviaVerbaleTesto,
-    reindicizzaKnowledgeBase,
     renderArchivioVerbali,
     renderAzioniVerbali,
-    renderDocumenti,
-} from './admin_docs_verbali.js';
+} from './admin_minutes.js';
 import { caricaAuditSicurezza, esportaAuditSicurezza } from './admin_security.js';
 
 export async function caricaTuttiDatiAdmin() {
@@ -40,7 +42,7 @@ export async function caricaTuttiDatiAdmin() {
     );
     if (rejectedAuth) {
         pulisciStatoAdminInMemoria();
-        gestisciSessioneScaduta();
+        notifySessionExpired();
     }
 }
 
@@ -63,9 +65,11 @@ export {
     verificaStatoGoogle,
     collegaGoogle,
     sincronizzaInbox,
+    caricaStoricoChatInterna,
     inviaChatInterna,
     caricaTicket,
     renderTicket,
+    inizializzaFattureUI,
     caricaFatture,
     creaFattura,
     caricaCatalogoAdmin,

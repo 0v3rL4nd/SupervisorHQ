@@ -1,4 +1,5 @@
 import { apiFetch } from './api.js';
+import { renderMessage } from './dom.js';
 
 const storicoSessione = [];
 let catalogRequestId = 0;
@@ -8,17 +9,17 @@ export async function caricaCatalogoClienti() {
     if (!grid) return;
 
     const reqId = ++catalogRequestId;
-    grid.innerHTML = '<p class="text-muted">Caricamento catalogo...</p>';
+    renderMessage(grid, 'Caricamento catalogo...', 'text-muted');
 
     try {
         const res = await apiFetch('/api/v1/soluzioni');
-        if (reqId !== catalogRequestId) return; // Ignora risposte obsolete
+        if (reqId !== catalogRequestId) return; // Ignore stale responses
 
         const lista = res.dati || [];
-        grid.innerHTML = '';
+        grid.replaceChildren();
 
         if (!lista.length) {
-            grid.innerHTML = '<p class="table-empty">Nessuna soluzione disponibile al momento.</p>';
+            renderMessage(grid, 'Nessuna soluzione disponibile al momento.');
             return;
         }
 
@@ -61,7 +62,7 @@ export async function caricaCatalogoClienti() {
         });
     } catch (err) {
         if (reqId !== catalogRequestId) return;
-        grid.innerHTML = `<p class="text-err">Errore caricamento catalogo: ${err.message}</p>`;
+        renderMessage(grid, `Errore caricamento catalogo: ${err.message}`, 'text-err');
     }
 }
 
@@ -92,7 +93,11 @@ export async function inviaPraticaCliente() {
     btn.disabled = true;
     btn.textContent = 'Elaborazione AI in corso...';
     esitoEl.classList.remove('hidden');
-    esitoEl.innerHTML = '<p class="text-muted">Il Supervisore AI sta analizzando e instradando la tua richiesta...</p>';
+    renderMessage(
+        esitoEl,
+        'Il Supervisore AI sta analizzando e instradando la tua richiesta...',
+        'text-muted'
+    );
 
     try {
         const res = await apiFetch('/api/v1/pratiche/nuova', {
@@ -100,7 +105,7 @@ export async function inviaPraticaCliente() {
             body: JSON.stringify({ mittente, testo_email }),
         });
 
-        esitoEl.innerHTML = '';
+        esitoEl.replaceChildren();
         const header = document.createElement('div');
         header.className = 'result-header';
 
@@ -128,14 +133,13 @@ export async function inviaPraticaCliente() {
         renderStoricoSessione();
 
         const lookupInput = document.getElementById('client_lookup_email');
-        if (lookupInput && email) {
-            lookupInput.value = email;
-            document.getElementById('btn_cerca_ticket_cliente')?.click();
+        if (lookupInput && mittente) {
+            lookupInput.value = mittente;
         }
 
         await cercaTicketCliente(mittente);
     } catch (err) {
-        esitoEl.innerHTML = '';
+        esitoEl.replaceChildren();
         const errBadge = document.createElement('span');
         errBadge.className = 'badge badge-err';
         errBadge.textContent = 'ERRORE';
@@ -155,7 +159,7 @@ function renderStoricoSessione() {
     if (!wrap || !list) return;
 
     wrap.classList.remove('hidden');
-    list.innerHTML = '';
+    list.replaceChildren();
     storicoSessione.slice(0, 5).forEach((item) => {
         const row = document.createElement('div');
         row.className = 'history-item';
@@ -189,16 +193,16 @@ export async function cercaTicketCliente(emailOverride = null) {
         return;
     }
 
-    container.innerHTML = '<p class="text-muted small-text">Ricerca ticket in corso...</p>';
+    renderMessage(container, 'Ricerca ticket in corso...', 'text-muted small-text');
     kpiRow?.classList.add('hidden');
 
     try {
         const res = await apiFetch(`/api/v1/portale/ticket?email=${encodeURIComponent(email)}`);
         const lista = res.dati || [];
-        container.innerHTML = '';
+        container.replaceChildren();
 
         if (!lista.length) {
-            container.innerHTML = '<p class="table-empty">Nessun ticket trovato per questa email.</p>';
+            renderMessage(container, 'Nessun ticket trovato per questa email.');
             return;
         }
 
@@ -257,7 +261,7 @@ export async function cercaTicketCliente(emailOverride = null) {
             container.appendChild(item);
         });
     } catch (err) {
-        container.innerHTML = `<p class="text-err small-text">Errore ricerca ticket: ${err.message}</p>`;
+        renderMessage(container, `Errore ricerca ticket: ${err.message}`, 'text-err small-text');
     }
 }
 

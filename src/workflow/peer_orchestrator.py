@@ -5,11 +5,12 @@ import re
 import time
 from typing import Any, Optional
 
+from src.agents.common import run_peer_specialist
 from src.agents.compliance_agent import esegui_analisi_compliance
 from src.agents.operations_agent import esegui_analisi_operativa
 from src.agents.security_agent import esegui_analisi_sicurezza
 from src.core.auth import CurrentUser
-from src.core.database import (
+from src.core.db import (
     lista_tutti_ticket,
     ottieni_contesto_crm_cliente,
     ottieni_storico_chat_interna,
@@ -18,7 +19,7 @@ from src.core.database import (
     salva_messaggio_chat_interna,
 )
 from src.core.llm_router import genera_risposta_llm
-from src.core.security_guard import ispeziona_output_dlp
+from src.core.security import ispeziona_output_dlp
 from src.tools.billing_tools import ottieni_tutte_le_fatture
 from src.workflow.blackboard import AGENTI_REGISTRATI, BlackboardCollaborativa
 
@@ -89,22 +90,22 @@ def _esegui_agente_dominio(
     uname = user.username if user else "sistema"
 
     if ag == "AGENTE_SICUREZZA":
-        return esegui_analisi_sicurezza(prompt_task, contesto_bb)
+        return esegui_analisi_sicurezza(prompt_task, contesto_bb, user=user)
     if ag == "AGENTE_COMPLIANCE":
-        return esegui_analisi_compliance(prompt_task, contesto_bb)
+        return esegui_analisi_compliance(prompt_task, contesto_bb, user=user)
     if ag == "AGENTE_OPERATIVO":
-        return esegui_analisi_operativa(prompt_task, contesto_bb)
+        return esegui_analisi_operativa(prompt_task, contesto_bb, user=user)
 
     dati_live: dict[str, Any] = {}
     if ag == "AGENTE_COMMERCIALE":
         dati_live["catalogo"] = ottieni_tutte_le_soluzioni()
     elif ag == "AGENTE_SUPPORTO":
-        if user is None or user.is_admin or user.ha_reparto("Assistenza Tecnica"):
+        if user is not None and (user.is_admin or user.ha_reparto("Assistenza Tecnica")):
             dati_live["ticket_recenti"] = lista_tutti_ticket()[:8]
         else:
             dati_live["ticket_recenti"] = "Dettaglio ticket riservato al reparto Assistenza Tecnica."
     elif ag == "AGENTE_CONTABILITA":
-        if user is None or user.is_admin or user.ha_reparto("Amministrazione") or user.ha_reparto("Contabilità"):
+        if user is not None and (user.is_admin or user.ha_reparto("Amministrazione") or user.ha_reparto("Contabilità")):
             dati_live["fatture"] = ottieni_tutte_le_fatture()
         else:
             dati_live["fatture"] = "Dati contabili riservati al reparto Amministrazione/Contabilità."
@@ -121,29 +122,16 @@ def _esegui_agente_dominio(
         f"<untrusted_task>\n{prompt_task}\n</untrusted_task>"
     )
 
-    try:
-        resp = genera_risposta_llm(
-            prompt=prompt,
-            complexity="medium",
-            json_mode=True,
-            caller=ag.lower(),
-            username=uname,
-        )
-        parsed = json.loads(resp.content)
-        peer = parsed.get("consulto_peer")
-        if not isinstance(peer, dict) or peer.get("a_agente") not in AGENTI_REGISTRATI:
-            peer = None
-        return {
-            "risposta": str(parsed.get("risposta") or f"Contributo completato da {ag}."),
-            "dati": parsed.get("dati") if isinstance(parsed.get("dati"), dict) else {},
-            "consulto_peer": peer,
-        }
-    except Exception:
-        return {
-            "risposta": f"[{ag}] Analisi completata sui dati di reparto disponibili.",
-            "dati": dati_live,
-            "consulto_peer": None,
-        }
+    return run_peer_specialist(
+        prompt=prompt,
+        caller=ag.lower(),
+        allowed_peers=set(AGENTI_REGISTRATI),
+        default_response=f"Contributo completato da {ag}.",
+        fallback_response=f"[{ag}] Analisi completata sui dati di reparto disponibili.",
+        fallback_data=dati_live,
+        data_builder=lambda parsed: parsed.get("dati") if isinstance(parsed.get("dati"), dict) else {},
+        username=uname,
+    )
 
 
 def _sintetizza_risposta_finale(

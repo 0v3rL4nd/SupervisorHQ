@@ -16,7 +16,7 @@ from src.api.schemas import (
 )
 from src.core.auth import CurrentUser
 from src.core.capabilities import require_admin, require_department
-from src.core.database import lista_tutti_ticket, ottieni_contesto_crm_cliente
+from src.core.db import get_ticket_by_code, lista_tutti_ticket, ottieni_contesto_crm_cliente
 from src.tools.email_tools import invia_email
 from src.tools.ticket_tools import (
     aggiorna_stato_ticket,
@@ -101,7 +101,7 @@ def api_proponi_risoluzione_ticket(
     codice_ticket: str,
     user: CurrentUser = Depends(require_department("Assistenza Tecnica")),
 ):
-    ticket = next((t for t in lista_tutti_ticket() if t["codice_ticket"] == codice_ticket), None)
+    ticket = get_ticket_by_code(codice_ticket)
     if not ticket:
         raise HTTPException(status_code=404, detail=f"Ticket {codice_ticket} non trovato.")
     try:
@@ -128,6 +128,7 @@ def api_proponi_risoluzione_ticket(
             parere_sec = esegui_analisi_sicurezza(
                 f"Valuta impatti di sicurezza per ticket {codice_ticket}: {ticket.get('problema')}",
                 {"contributi": {"AGENTE_SUPPORTO": [{"esito": passaggi[0]["esito"]}]}},
+                user=user,
             )
             passaggi.append({
                 "agente": "AGENTE_SICUREZZA",
@@ -141,6 +142,7 @@ def api_proponi_risoluzione_ticket(
             parere_comp = esegui_analisi_compliance(
                 f"Verifica vincoli GDPR/contrattuali per ticket {codice_ticket}: {ticket.get('problema')}",
                 {"contributi": {"AGENTE_SUPPORTO": [{"esito": passaggi[0]["esito"]}]}},
+                user=user,
             )
             passaggi.append({
                 "agente": "AGENTE_COMPLIANCE",
@@ -178,7 +180,7 @@ def api_rigenera_risoluzione_ticket(
     req: RigeneraTicketRequest,
     user: CurrentUser = Depends(require_department("Assistenza Tecnica")),
 ):
-    ticket = next((t for t in lista_tutti_ticket() if t["codice_ticket"] == codice_ticket), None)
+    ticket = get_ticket_by_code(codice_ticket)
     if not ticket:
         raise HTTPException(status_code=404, detail=f"Ticket {codice_ticket} non trovato.")
     if not req.istruzioni_utente.strip():
@@ -197,7 +199,7 @@ def api_committa_risoluzione_ticket(
     req: CommittaRisoluzioneTicketRequest,
     user: CurrentUser = Depends(require_department("Assistenza Tecnica", ruoli_ammessi={"manager"})),
 ):
-    ticket = next((t for t in lista_tutti_ticket() if t["codice_ticket"] == codice_ticket), None)
+    ticket = get_ticket_by_code(codice_ticket)
     if not ticket:
         raise HTTPException(status_code=404, detail=f"Ticket {codice_ticket} non trovato.")
     try:

@@ -8,7 +8,7 @@ from src.api.schemas import (
 )
 from src.core.auth import CurrentUser
 from src.core.capabilities import require_admin, require_department
-from src.core.database import aggiorna_soluzione, crea_soluzione, elimina_soluzione
+from src.core.db import aggiorna_soluzione, crea_soluzione, elimina_soluzione
 from src.tools.billing_tools import (
     aggiorna_fattura,
     crea_nuova_fattura,
@@ -82,7 +82,13 @@ def api_crea_fattura(
     user: CurrentUser = Depends(require_department("Amministrazione", "Contabilità", ruoli_ammessi={"manager"})),
 ):
     try:
-        numero = crea_nuova_fattura(req.importo)
+        numero = crea_nuova_fattura(
+            importo=req.importo,
+            email_cliente=req.email_cliente,
+            direzione=req.direzione,
+            creato_da=user.username,
+            descrizione=req.descrizione,
+        )
         snap = registra_flusso_su_blackboard(
             canale="CONTABILITA",
             richiedente=user.username,
@@ -92,7 +98,12 @@ def api_crea_fattura(
                     "agente": "AGENTE_CONTABILITA",
                     "obiettivo": f"Creazione fattura {numero}",
                     "esito": f"Emessa fattura {numero} per € {req.importo:.2f}.",
-                    "dati": {"numero_fattura": numero, "importo": req.importo},
+                    "dati": {
+                        "numero_fattura": numero,
+                        "importo": req.importo,
+                        "direzione": req.direzione,
+                        "email_cliente": req.email_cliente,
+                    },
                 }
             ],
         )
@@ -102,6 +113,8 @@ def api_crea_fattura(
             "task_id": snap["task_id"],
             "delegation_chain": snap["delegation_chain"],
         }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -143,7 +156,13 @@ def api_aggiorna_fattura(
     user: CurrentUser = Depends(require_department("Amministrazione", "Contabilità", ruoli_ammessi={"manager"})),
 ):
     try:
-        aggiornata = aggiorna_fattura(numero_fattura, req.importo, req.stato)
+        aggiornata = aggiorna_fattura(
+            numero_fattura,
+            importo=req.importo,
+            stato=req.stato,
+            direzione=req.direzione,
+            email_cliente=req.email_cliente,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if not aggiornata:

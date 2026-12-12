@@ -1,4 +1,9 @@
-import { apiFetch, getToken } from './api.js';
+/**
+ * Security Mini-SIEM audit log table, live risk bars, and CSV/JSON export module.
+ */
+
+import { apiDownload, apiFetch } from './api.js';
+import { renderEmptyRow, renderErrorRow } from './dom.js';
 import { handleAdminError } from './admin_state.js';
 
 export async function caricaAuditSicurezza() {
@@ -28,9 +33,9 @@ export async function caricaAuditSicurezza() {
         }
 
         const lista = res.dati || [];
-        tbody.innerHTML = '';
+        tbody.replaceChildren();
         if (!lista.length) {
-            tbody.innerHTML = '<tr><td colspan="5" class="table-empty">Nessun evento di sicurezza registrato.</td></tr>';
+            renderEmptyRow(tbody, 5, 'Nessun evento di sicurezza registrato.');
             return;
         }
 
@@ -66,35 +71,19 @@ export async function caricaAuditSicurezza() {
         });
     } catch (err) {
         if (handleAdminError(err)) return;
-        tbody.innerHTML = `<tr><td colspan="5" class="text-err">Errore audit log: ${err.message}</td></tr>`;
+        renderErrorRow(tbody, 5, `Errore audit log: ${err.message}`);
     }
 }
 
 export async function esportaAuditSicurezza(formato = 'csv') {
     try {
-        const token = getToken() || '';
-        const res = await fetch(`/api/v1/amministrazione/sicurezza/audit/export?formato=${encodeURIComponent(formato)}`, {
-            headers: token ? { Authorization: `Bearer ${token}` } : {}
-        });
-        if (res.status === 401) {
-            handleAdminError(new Error('UNAUTHORIZED'));
-            return;
-        }
-        if (!res.ok) {
-            const err = await res.json().catch(() => ({}));
-            throw new Error(err.detail || `Errore HTTP ${res.status}`);
-        }
-
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `supervisorhq_audit.${formato}`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
+        await apiDownload(
+            `/api/v1/amministrazione/sicurezza/audit/export?formato=${encodeURIComponent(formato)}`,
+            `supervisorhq_audit.${formato}`,
+            true
+        );
     } catch (err) {
+        if (handleAdminError(err)) return;
         alert(`Errore esportazione audit (${formato.toUpperCase()}): ${err.message}`);
     }
 }

@@ -1,3 +1,5 @@
+"""PDF receipt generation tool with temp_invoices/ path sandboxing and PolicyEngine PEP wrapper."""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -7,16 +9,10 @@ import re
 from fpdf import FPDF
 
 from src.core.auth import CurrentUser
-from src.core.database import registra_evento_sicurezza
-from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
-from src.core.policy_pep import execute_with_policy
-from src.core.security_guard import ispeziona_output_dlp
+from src.core.config import TEMP_INVOICES_DIR as TEMP_DIR
+from src.tools._policy import run_protected_tool
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-TEMP_DIR = os.path.realpath(os.path.join(BASE_DIR, "temp_invoices"))
 os.makedirs(TEMP_DIR, exist_ok=True)
-
-_PDF_POLICY = PolicyEngine()
 
 
 def _nome_file_sicuro(numero_fattura: str) -> str:
@@ -97,25 +93,7 @@ def genera_ricevuta_pdf_protetta(
     approved: bool = False,
 ) -> str:
     """Genera la ricevuta PDF applicando PolicyEngine + PolicyPEP e restituisce il percorso locale."""
-    params = {
-        "numero_fattura": numero_fattura,
-        "email_cliente": email_cliente,
-        "importo": float(importo),
-        "codici": list(codici),
-    }
-    dec = _PDF_POLICY.evaluate(
-        PolicyRequest(
-            user=user,
-            agent_name=agent_name,
-            tool_name="docs_write",
-            action_type="create",
-            params=params,
-            delegation_chain=[agent_name],
-        )
-    )
-    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else approved
-    return execute_with_policy(
-        engine=_PDF_POLICY,
+    return run_protected_tool(
         user=user,
         agent_name=agent_name,
         tool_name="docs_write",
@@ -126,9 +104,12 @@ def genera_ricevuta_pdf_protetta(
             kw["importo"],
             kw["codici"],
         ),
-        params=params,
-        approved=eff_approved,
+        params={
+            "numero_fattura": numero_fattura,
+            "email_cliente": email_cliente,
+            "importo": float(importo),
+            "codici": list(codici),
+        },
+        approved=approved,
         apply_dlp=False,
-        log_fn=registra_evento_sicurezza,
-        dlp_fn=ispeziona_output_dlp,
     )

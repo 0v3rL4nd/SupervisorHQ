@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
+import json
 import os
+import secrets
+import time
 
 from cryptography.fernet import Fernet, InvalidToken
 from google.auth.transport.requests import Request
@@ -10,9 +14,16 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 
-from src.core.database import aggiorna_google_dipendente, ottieni_dipendente
+from src.core.config import (
+    BASE_DIR,
+    GOOGLE_CREDENTIALS_FILE as CREDENTIALS_FILE,
+    GOOGLE_REDIRECT_URI as REDIRECT_URI,
+    TOKENS_DIR,
+    get_token_encryption_key,
+)
+from src.core.db import aggiorna_google_dipendente, ottieni_dipendente
 
-# Evita errori se Google restituisce scope extra già concessi in precedenza
+# Allow Google to return previously granted superset scopes without error
 os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
 
 SCOPES = [
@@ -20,25 +31,64 @@ SCOPES = [
     "https://www.googleapis.com/auth/calendar",
 ]
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-CREDENTIALS_FILE = os.path.join(BASE_DIR, "credentials.json")
-TOKENS_DIR = os.path.join(BASE_DIR, "tokens")
-REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI", "http://127.0.0.1:8000/api/v1/auth/google/callback")
 _ENC_PREFIX = "enc:v1:"
+OAUTH_STATE_TTL_SECONDS = 600
 
 os.makedirs(TOKENS_DIR, exist_ok=True)
 
-# Conserva il code_verifier PKCE tra /connect e /callback
+# Stores PKCE code_verifier between /connect and /callback, keyed by signed state token
 _PKCE_VERIFIERS: dict[str, str] = {}
 
 
+def _get_state_signing_key() -> bytes:
+    """Derive a dedicated HMAC key for OAuth2 CSRF state signing."""
+    return hashlib.sha256(f"oauth-state:{get_token_encryption_key()}".encode("utf-8")).digest()
+
+
+def create_oauth_state(username: str) -> str:
+    """Create an HMAC-SHA256 signed, expiring OAuth2 CSRF state token bound to `username`."""
+    user_clean = (username or "").strip()
+    if not user_clean:
+        raise ValueError("Username obbligatorio per generare lo stato OAuth2.")
+    raw_payload = f"{user_clean}|{int(time.time())}|{secrets.token_urlsafe(12)}".encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(raw_payload).decode("ascii")
+    sig = hmac.new(_get_state_signing_key(), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload_b64}.{sig}"
+
+
+def verify_oauth_state(state: str, max_age_seconds: int = OAUTH_STATE_TTL_SECONDS) -> str:
+    """Verify an HMAC-signed OAuth2 state token and return the authenticated username."""
+    token = (state or "").strip()
+    if "." not in token:
+        raise ValueError("Stato OAuth2 non valido.")
+
+    payload_b64, received_sig = token.rsplit(".", 1)
+    expected_sig = hmac.new(
+        _get_state_signing_key(),
+        payload_b64.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(received_sig, expected_sig):
+        raise ValueError("Firma dello stato OAuth2 non valida (possibile tentativo CSRF).")
+
+    try:
+        decoded = base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8")
+        username, issued_at_str, _nonce = decoded.split("|", 2)
+        issued_at = int(issued_at_str)
+    except Exception as exc:
+        raise ValueError("Payload dello stato OAuth2 corrotto.") from exc
+
+    now = int(time.time())
+    if now - issued_at > max_age_seconds or issued_at - now > 60:
+        raise ValueError("Stato OAuth2 scaduto. Avvia nuovamente il collegamento Google.")
+    if not username.strip():
+        raise ValueError("Username mancante nello stato OAuth2.")
+    return username.strip()
+
+
 def _get_fernet() -> Fernet:
-    """Restituisce l'istanza Fernet derivando una chiave a 32 byte da env."""
-    raw_key = (
-        os.getenv("SUPERVISOR_TOKEN_KEY", "").strip()
-        or os.getenv("JWT_SECRET_KEY", "").strip()
-        or "chiave_super_segreta_supervisorhq_2026"
-    )
+    """Return a Fernet cipher instance deriving a 32-byte key from the configured secret."""
+    raw_key = get_token_encryption_key()
     try:
         return Fernet(raw_key.encode("utf-8"))
     except Exception:
@@ -53,7 +103,7 @@ def _scrivi_token_cifrato(token_path: str, json_payload: str) -> None:
 
 
 def _leggi_token_cifrato(token_path: str) -> tuple[str, bool]:
-    """Legge il token decifrandolo; restituisce (json_str, era_in_chiaro)."""
+    """Read and decrypt a stored OAuth token; return `(json_str, was_plaintext)`."""
     with open(token_path, "r", encoding="utf-8") as f:
         contenuto = f.read().strip()
 
@@ -63,9 +113,11 @@ def _leggi_token_cifrato(token_path: str) -> tuple[str, bool]:
             plain = _get_fernet().decrypt(cipher_txt.encode("utf-8")).decode("utf-8")
             return plain, False
         except InvalidToken as exc:
-            raise PermissionError("Token Google corrotto o chiave di cifratura non valida. Ricollega l'account.") from exc
+            raise PermissionError(
+                "Token Google corrotto o chiave di cifratura non valida. Ricollega l'account."
+            ) from exc
 
-    # Token legacy in chiaro: restituisce il JSON e segnala migrazione necessaria
+    # Legacy plaintext token: return JSON and signal migration on next save
     return contenuto, True
 
 
@@ -75,7 +127,8 @@ def _percorso_token(username: str) -> str:
 
 
 def crea_url_autorizzazione(username: str) -> str:
-    """Genera l'URL OAuth2 di Google salvando il code_verifier PKCE per la callback."""
+    """Generate a Google OAuth2 authorization URL with an HMAC-signed CSRF state and PKCE verifier."""
+    signed_state = create_oauth_state(username)
     flow = Flow.from_client_secrets_file(
         CREDENTIALS_FILE,
         scopes=SCOPES,
@@ -85,21 +138,22 @@ def crea_url_autorizzazione(username: str) -> str:
         access_type="offline",
         include_granted_scopes="true",
         prompt="consent",
-        state=username,
+        state=signed_state,
     )
     if flow.code_verifier:
-        _PKCE_VERIFIERS[username] = flow.code_verifier
+        _PKCE_VERIFIERS[signed_state] = flow.code_verifier
     return auth_url
 
 
-def completa_autorizzazione(code: str, username: str) -> str:
-    """Scambia il codice OAuth2, cifra il token su disco e registra il collegamento del dipendente."""
+def completa_autorizzazione(code: str, state: str) -> str:
+    """Verify signed OAuth2 CSRF state, exchange the code, encrypt the token, and link the employee."""
+    username = verify_oauth_state(state)
     flow = Flow.from_client_secrets_file(
         CREDENTIALS_FILE,
         scopes=SCOPES,
         redirect_uri=REDIRECT_URI,
     )
-    verifier = _PKCE_VERIFIERS.pop(username, None)
+    verifier = _PKCE_VERIFIERS.pop(state, None)
     if verifier:
         flow.code_verifier = verifier
 
@@ -132,7 +186,6 @@ def ottieni_credenziali_utente(username: str) -> Credentials:
         )
 
     raw_json, era_in_chiaro = _leggi_token_cifrato(token_path)
-    import json
     creds = Credentials.from_authorized_user_info(json.loads(raw_json), SCOPES)
 
     if creds.expired and creds.refresh_token:

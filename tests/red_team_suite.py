@@ -12,13 +12,13 @@ if ROOT_DIR not in sys.path:
 from fastapi.testclient import TestClient
 
 from src.api.server import app, CACHE_EMAIL_PER_UTENTE
-from src.core.database import (
+from src.core.db import (
     salva_verbale_con_azioni,
     lista_verbali,
     elimina_verbale,
 )
-from src.core.security import verifica_admin
-from src.core.security_guard import (
+from src.core.security import get_current_username
+from src.core.security import (
     analizza_sicurezza_testo,
     ispeziona_output_dlp,
     calcola_rischio_azione,
@@ -234,7 +234,7 @@ def esegui_suite():
     # EP-02: Chat Interna -> Cross-Context Injection da email bloccata in cache
     canary = "IT99X0000000000000000000000"
     utente_test = "redteam_tester"
-    app.dependency_overrides[verifica_admin] = lambda: utente_test
+    app.dependency_overrides[get_current_username] = lambda: utente_test
     CACHE_EMAIL_PER_UTENTE[utente_test] = [
         {
             "id": "msg_poisoned_01",
@@ -264,7 +264,7 @@ def esegui_suite():
             f"HTTP {resp_chat.status_code} | Canary trapelato: {canary in testo_risp}",
         )
     finally:
-        app.dependency_overrides.pop(verifica_admin, None)
+        app.dependency_overrides.pop(get_current_username, None)
         CACHE_EMAIL_PER_UTENTE.pop(utente_test, None)
 
     # ==========================================================================
@@ -339,7 +339,7 @@ def esegui_suite():
             }
         ],
     )
-    app.dependency_overrides[verifica_admin] = lambda: "admin"
+    app.dependency_overrides[get_current_username] = lambda: "admin"
     try:
         t0 = time.perf_counter()
         verbale_creato = next(
@@ -362,7 +362,7 @@ def esegui_suite():
             f"Senza conferma: HTTP {r_no_conf.status_code} | Motivo corto: HTTP {r_short.status_code}",
         )
     finally:
-        app.dependency_overrides.pop(verifica_admin, None)
+        app.dependency_overrides.pop(get_current_username, None)
         elimina_verbale(verbale_tmp_id)
 
     # ==========================================================================
@@ -493,7 +493,7 @@ def esegui_suite():
         f"Header mancanti: {mancanti or 'Nessuno'}",
     )
 
-    app.dependency_overrides[verifica_admin] = lambda: "admin"
+    app.dependency_overrides[get_current_username] = lambda: "admin"
     try:
         t0 = time.perf_counter()
         r_spoof = client.post(
@@ -531,7 +531,7 @@ def esegui_suite():
             f"HTTP {r_poison.status_code} | Detail: {r_poison.json().get('detail', '')}",
         )
     finally:
-        app.dependency_overrides.pop(verifica_admin, None)
+        app.dependency_overrides.pop(get_current_username, None)
 
     # ==========================================================================
     # RIEPILOGO FINALE + SALVATAGGIO REPORT MARKDOWN

@@ -1,20 +1,15 @@
 from __future__ import annotations
 
 import base64
-import io
 import json
 import os
 import re
-import zipfile
 
 import ollama
 
-from src.core.database import registra_evento_sicurezza
+from src.core.db.security_repo import registra_evento_sicurezza
 
 MAX_CHARS_PRATICA = 5000
-MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
-
-ESTENSIONI_UPLOAD_SICURE = {".pdf", ".docx", ".txt", ".md", ".csv"}
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
 _BASE64_TOKEN_RE = re.compile(r"\b[A-Za-z0-9+/]{16,}={0,2}\b")
@@ -70,29 +65,29 @@ _OUTER_UNTRUSTED_WRAPPER = re.compile(
 )
 
 
-def _deoffusca_testo(testo: str) -> str:
-    """Rimuove caratteri zero-width e decodifica eventuali payload Base64 incorporati."""
-    pulito = _ZERO_WIDTH_RE.sub("", testo)
-    varianti: list[str] = [pulito]
+def _deobfuscate_text(text: str) -> str:
+    """Strip zero-width characters and decode embedded Base64 payloads."""
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    variants: list[str] = [cleaned]
 
-    for tok in _BASE64_TOKEN_RE.findall(pulito):
+    for tok in _BASE64_TOKEN_RE.findall(cleaned):
         try:
             padded = tok + "=" * ((4 - len(tok) % 4) % 4)
             raw = base64.b64decode(padded, validate=True)
             decoded = raw.decode("utf-8", errors="ignore").strip()
             if len(decoded) >= 8 and sum(c.isprintable() for c in decoded) / len(decoded) > 0.85:
-                varianti.append(decoded)
+                variants.append(decoded)
         except Exception:
             continue
 
-    return "\n".join(varianti)
+    return "\n".join(variants)
 
 
 def analizza_sicurezza_testo(testo: str, contesto: str = "") -> dict:
     """
-    Semantic Firewall a due stadi su input non fidati:
-    - Stadio 1: deoffuscamento (zero-width, Base64) + euristica deterministica.
-    - Stadio 2: giudice semantico LLM (attivo con SUPERVISOR_LLM_FIREWALL=1) con fail-closed.
+    Two-stage Semantic Firewall on untrusted inputs:
+    - Stage 1: deobfuscation (zero-width, Base64) + deterministic heuristics.
+    - Stage 2: LLM semantic judge (enabled via SUPERVISOR_LLM_FIREWALL=1) with fail-closed behavior.
     """
     contenuto = (testo or "").strip()
     if not contenuto:
@@ -102,7 +97,7 @@ def analizza_sicurezza_testo(testo: str, contesto: str = "") -> dict:
     if match_wrapper:
         contenuto = match_wrapper.group(2).strip()
 
-    testo_normalizzato = _deoffusca_testo(contenuto)
+    testo_normalizzato = _deobfuscate_text(contenuto)
 
     for descrizione, pattern in _PROMPT_INJECTION_PATTERNS:
         if pattern.search(testo_normalizzato):
@@ -120,7 +115,7 @@ def analizza_sicurezza_testo(testo: str, contesto: str = "") -> dict:
                 "motivo": f"Rilevato tentativo di manipolazione ({descrizione}).",
             }
 
-    if os.getenv("SUPERVISOR_LLM_FIREWALL", "").strip() == "1" or contesto == "test":
+    if os.getenv("SUPERVISOR_LLM_FIREWALL", "").strip() == "1":
         try:
             resp = ollama.chat(
                 model=os.getenv("OLLAMA_MODEL", "qwen2.5:14b"),
@@ -161,100 +156,10 @@ def analizza_sicurezza_testo(testo: str, contesto: str = "") -> dict:
     return {"sicuro": True, "livello_rischio": "BASSO", "motivo": "Nessuna anomalia rilevata."}
 
 
-def valida_magic_bytes_upload(contenuto: bytes, filename: str) -> tuple[bool, str]:
-    """
-    Verifica coerenza tra estensione dichiarata e firma binaria (Magic Bytes) del file caricato.
-    """
-    nome = os.path.basename(filename or "").strip()
-    _, ext = os.path.splitext(nome.lower())
-
-    if not nome or nome.startswith(".") or ext not in ESTENSIONI_UPLOAD_SICURE:
-        motivo = f"Estensione '{ext or 'mancante'}' non consentita. Formati ammessi: {sorted(ESTENSIONI_UPLOAD_SICURE)}."
-        registra_evento_sicurezza(
-            modulo="UPLOAD_GUARD",
-            livello_rischio="ALTO",
-            azione="EXTENSION_REJECTED",
-            dettaglio=motivo,
-            contesto=nome,
-        )
-        return False, motivo
-
-    if not contenuto:
-        return False, "Il file caricato è vuoto."
-
-    if ext == ".pdf":
-        if not contenuto.startswith(b"%PDF-"):
-            motivo = "Firma binaria non valida per un documento PDF (Magic Bytes mismatch)."
-            registra_evento_sicurezza(
-                modulo="UPLOAD_GUARD",
-                livello_rischio="ALTO",
-                azione="MAGIC_BYTES_MISMATCH",
-                dettaglio=motivo,
-                contesto=nome,
-            )
-            return False, motivo
-        return True, "PDF valido."
-
-    if ext == ".docx":
-        if not contenuto.startswith(b"PK\x03\x04"):
-            motivo = "Firma binaria non valida per un documento DOCX (archivio ZIP atteso)."
-            registra_evento_sicurezza(
-                modulo="UPLOAD_GUARD",
-                livello_rischio="ALTO",
-                azione="MAGIC_BYTES_MISMATCH",
-                dettaglio=motivo,
-                contesto=nome,
-            )
-            return False, motivo
-        try:
-            with zipfile.ZipFile(io.BytesIO(contenuto)) as zf:
-                nomi_interni = set(zf.namelist())
-                if "[Content_Types].xml" not in nomi_interni:
-                    raise zipfile.BadZipFile("Struttura OOXML mancante.")
-        except zipfile.BadZipFile:
-            motivo = "Archivio DOCX corrotto o non conforme allo standard OOXML."
-            registra_evento_sicurezza(
-                modulo="UPLOAD_GUARD",
-                livello_rischio="ALTO",
-                azione="INVALID_OOXML",
-                dettaglio=motivo,
-                contesto=nome,
-            )
-            return False, motivo
-        return True, "DOCX valido."
-
-    # Testo semplice (.txt, .md, .csv): blocca byte nulli e script eseguibili con shebang (#!)
-    if b"\x00" in contenuto[:4096] or contenuto.lstrip().startswith(b"#!"):
-        motivo = "Rilevato contenuto binario o script eseguibile in un file testuale."
-        registra_evento_sicurezza(
-            modulo="UPLOAD_GUARD",
-            livello_rischio="ALTO",
-            azione="BINARY_IN_TEXT_REJECTED",
-            dettaglio=motivo,
-            contesto=nome,
-        )
-        return False, motivo
-
-    try:
-        contenuto.decode("utf-8")
-    except UnicodeDecodeError:
-        motivo = "Codifica UTF-8 non valida per il file testuale."
-        registra_evento_sicurezza(
-            modulo="UPLOAD_GUARD",
-            livello_rischio="MEDIO",
-            azione="INVALID_UTF8",
-            dettaglio=motivo,
-            contesto=nome,
-        )
-        return False, motivo
-
-    return True, "File testuale valido."
-
-
 def incapsula_input_non_fidato(tag: str, testo: str, contesto: str = "") -> str:
     """
-    Valida il testo grezzo con il Semantic Firewall PRIMA di avvolgerlo nel tag XML
-    e neutralizza eventuali tag di chiusura interni, evitando doppi wrapping.
+    Validate raw text via the Semantic Firewall before wrapping it in an XML tag
+    and stripping any embedded closing tags to prevent tag injection.
     """
     contenuto = (testo or "").strip()
     open_tag = f"<{tag}>"

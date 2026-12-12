@@ -1,3 +1,5 @@
+"""RBAC Knowledge Base search, indexing, and deletion tools governed by PolicyEngine + PEP + DLP."""
+
 from __future__ import annotations
 
 import sqlite3
@@ -6,18 +8,19 @@ from typing import Any, Callable, Iterable, Optional
 from pydantic import BaseModel
 
 from src.core.auth import CurrentUser
-from src.core.database import get_connection, registra_evento_sicurezza
+from src.core.db import get_connection, registra_evento_sicurezza
 from src.core.policy_engine import AutonomyLevel, PolicyDecision, PolicyEngine, PolicyRequest
-from src.core.policy_pep import execute_with_policy, enforce_policy
+from src.core.policy_pep import ApprovalRequiredError, enforce_policy
 from src.core.rbac_rag import (
     RagChunkResult,
     RagIngestResult,
     formatta_contesto_rag_sicuro,
     indicizza_documento_rbac,
     init_rag_tables,
-    recupera_contesto_rag,
+    recupera_contesto_rbac,
 )
-from src.core.security_guard import ispeziona_output_dlp
+from src.core.security import ispeziona_output_dlp
+from src.tools._policy import TOOL_POLICY_ENGINE
 
 
 class KbSearchOutput(BaseModel):
@@ -41,6 +44,53 @@ class KbDeleteOutput(BaseModel):
     nome_file: str
     deleted_chunks: int
     conferma_critica: bool
+
+
+def _execute_kb_with_decision(
+    *,
+    pdp: PolicyEngine,
+    user: CurrentUser,
+    agent_name: str,
+    tool_name: str,
+    action_type: str,
+    params: dict[str, Any],
+    approved: bool,
+    tool_fn: Callable[[], Any],
+    log_fn: Callable[..., None],
+) -> tuple[PolicyDecision, Any]:
+    """Evaluate policy once, enforce HITL gate, execute `tool_fn`, and emit audit log."""
+    req = PolicyRequest(
+        user=user,
+        agent_name=agent_name,
+        tool_name=tool_name,
+        action_type=action_type,
+        params=params,
+        delegation_chain=[agent_name],
+    )
+    decision = enforce_policy(
+        engine=pdp,
+        user=user,
+        agent_name=agent_name,
+        tool_name=tool_name,
+        action_type=action_type,
+        params=params,
+        delegation_chain=[agent_name],
+        log_fn=log_fn,
+    )
+    if decision.autonomy_level in (AutonomyLevel.SINGLE_APPROVAL, AutonomyLevel.DUAL_APPROVAL) and not approved:
+        raise ApprovalRequiredError(decision, req)
+
+    result = tool_fn()
+    if callable(log_fn):
+        log_fn(
+            "POLICY_ENGINE",
+            decision.risk_score,
+            "TOOL_EXECUTED",
+            f"{decision.matched_rule}: eseguito (approved={approved})",
+            utente_o_mittente=user.username,
+            contesto=f"agent={agent_name};tool={tool_name};action={action_type};ruolo={user.ruolo};reparto={user.reparto}",
+        )
+    return decision, result
 
 
 def _verifica_doppia_conferma_se_necessaria(
@@ -82,38 +132,24 @@ def tool_kb_search_rbac(
     log_fn: Callable[..., None] = registra_evento_sicurezza,
 ) -> KbSearchOutput:
     """Tool di ricerca RBAC-RAG con enforcement PEP e redazione Output DLP."""
-    pdp = engine or PolicyEngine()
+    pdp = engine or TOOL_POLICY_ENGINE
     params = {"query": query, "top_k": top_k}
-    dec = pdp.evaluate(
-        PolicyRequest(
-            user=user,
-            agent_name=agent_name,
-            tool_name="kb_search_rbac",
-            action_type="read",
-            params=params,
-            delegation_chain=[agent_name],
-        )
-    )
-    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else False
-
-    chunks = execute_with_policy(
-        engine=pdp,
+    dec, chunks = _execute_kb_with_decision(
+        pdp=pdp,
         user=user,
         agent_name=agent_name,
         tool_name="kb_search_rbac",
         action_type="read",
-        tool_fn=lambda **kw: recupera_contesto_rag(
-            query=kw["query"],
+        params=params,
+        approved=False,
+        tool_fn=lambda: recupera_contesto_rbac(
+            query=query,
             user=user,
-            top_k=kw["top_k"],
+            top_k=top_k,
             embed_fn=embed_fn,
             log_fn=log_fn,
         ),
-        params=params,
-        approved=eff_approved,
-        apply_dlp=False,
         log_fn=log_fn,
-        dlp_fn=ispeziona_output_dlp,
     )
 
     raw_context = formatta_contesto_rag_sicuro(chunks)
@@ -146,7 +182,7 @@ def tool_kb_index_document(
     log_fn: Callable[..., None] = registra_evento_sicurezza,
 ) -> KbIndexOutput:
     """Tool di indicizzazione documentale RBAC governato da PolicyEngine/PEP."""
-    pdp = engine or PolicyEngine()
+    pdp = engine or TOOL_POLICY_ENGINE
     roles_list = list(allowed_roles) if allowed_roles is not None else []
     depts_list = list(allowed_departments) if allowed_departments is not None else []
     params = {
@@ -157,19 +193,7 @@ def tool_kb_index_document(
         "allowed_departments": depts_list,
     }
 
-    dec = pdp.evaluate(
-        PolicyRequest(
-            user=user,
-            agent_name=agent_name,
-            tool_name="kb_index_document",
-            action_type="create",
-            params=params,
-            delegation_chain=[agent_name],
-        )
-    )
-    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else approved
-
-    def _run_ingest(**_kw):
+    def _run_ingest() -> RagIngestResult:
         kwargs_ingest: dict[str, Any] = {
             "nome_file": nome_file,
             "titolo": titolo,
@@ -185,18 +209,16 @@ def tool_kb_index_document(
             kwargs_ingest["security_check_fn"] = security_check_fn
         return indicizza_documento_rbac(**kwargs_ingest)
 
-    ingested = execute_with_policy(
-        engine=pdp,
+    dec, ingested = _execute_kb_with_decision(
+        pdp=pdp,
         user=user,
         agent_name=agent_name,
         tool_name="kb_index_document",
         action_type="create",
-        tool_fn=_run_ingest,
         params=params,
-        approved=eff_approved,
-        apply_dlp=False,
+        approved=approved,
+        tool_fn=_run_ingest,
         log_fn=log_fn,
-        dlp_fn=ispeziona_output_dlp,
     )
 
     return KbIndexOutput(
@@ -217,7 +239,7 @@ def tool_kb_delete_document(
     log_fn: Callable[..., None] = registra_evento_sicurezza,
 ) -> KbDeleteOutput:
     """Tool distruttivo di rimozione documento dalla KB con DUAL_APPROVAL e audit."""
-    pdp = engine or PolicyEngine()
+    pdp = engine or TOOL_POLICY_ENGINE
     params = {
         "nome_file": nome_file,
         "conferma_critica": conferma_critica,
@@ -273,5 +295,5 @@ def tool_kb_delete_document(
         autonomy_level=decision.autonomy_level,
         nome_file=nome_file,
         deleted_chunks=deleted_chunks,
-        conferma_critica=True,
+        conferma_critica=bool(conferma_critica),
     )

@@ -2,21 +2,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
-import pytest
-
-from src.core.database import inizializza_database, lista_eventi_sicurezza
+from src.core.db import lista_eventi_sicurezza
 from src.core.llm_router import genera_risposta_llm, ottieni_stato_router_llm
-
-
-@pytest.fixture()
-def isolated_db(tmp_path, monkeypatch):
-    db_file = tmp_path / "test_llm_router.db"
-    monkeypatch.setenv("SUPERVISOR_DB_PATH", str(db_file))
-    import src.core.db.connection as conn_mod
-
-    monkeypatch.setattr(conn_mod, "DB_PATH", str(db_file))
-    inizializza_database()
-    return db_file
 
 
 def test_routing_per_complessita_e_telemetria(isolated_db, monkeypatch):

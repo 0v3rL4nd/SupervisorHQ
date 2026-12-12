@@ -1,10 +1,13 @@
+"""Operations coordinator specialist agent with user-scoped RBAC on minutes and tickets."""
+
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Optional
 
-from src.core.database import lista_tutti_ticket, lista_verbali
-from src.core.llm_router import genera_risposta_llm
+from src.agents.common import run_peer_specialist
+from src.core.auth import CurrentUser
+from src.core.db import lista_tutti_ticket, lista_verbali
 
 AGENTI_CONSULTABILI = {
     "AGENTE_SEGRETERIA",
@@ -14,15 +17,27 @@ AGENTI_CONSULTABILI = {
 }
 
 
-def esegui_analisi_operativa(obiettivo: str, contesto_blackboard: dict[str, Any] | None = None) -> dict[str, Any]:
+def esegui_analisi_operativa(
+    obiettivo: str,
+    contesto_blackboard: dict[str, Any] | None = None,
+    user: Optional[CurrentUser] = None,
+) -> dict[str, Any]:
     """
     AGENTE_OPERATIVO: coordina carichi tra reparti, stato ticket aperti, azioni HITL da verbali
     e dipendenze operative. Può interpellare AGENTE_SEGRETERIA, AGENTE_SUPPORTO o AGENTE_COMMERCIALE.
     """
-    tickets_aperti = [
-        t for t in lista_tutti_ticket() if str(t.get("stato", "")).upper() in {"APERTO", "IN_LAVORAZIONE"}
-    ]
-    verbali = lista_verbali(is_admin=True)
+    if user is not None and (user.is_admin or user.ha_reparto("Assistenza Tecnica")):
+        tickets_aperti = [
+            t for t in lista_tutti_ticket() if str(t.get("stato", "")).upper() in {"APERTO", "IN_LAVORAZIONE"}
+        ]
+    else:
+        tickets_aperti = []
+
+    if user is not None:
+        verbali = lista_verbali(username=user.username, is_admin=user.is_admin)
+    else:
+        verbali = []
+
     azioni_pendenti = [
         {
             "id": az.get("id"),
@@ -57,32 +72,23 @@ def esegui_analisi_operativa(obiettivo: str, contesto_blackboard: dict[str, Any]
         f"<untrusted_task>\n{obiettivo}\n</untrusted_task>"
     )
 
-    try:
-        resp = genera_risposta_llm(
-            prompt=prompt,
-            complexity="medium",
-            json_mode=True,
-            caller="agente_operativo",
-        )
-        parsed = json.loads(resp.content)
-        peer = parsed.get("consulto_peer")
-        if not isinstance(peer, dict) or peer.get("a_agente") not in AGENTI_CONSULTABILI:
-            peer = None
-        return {
-            "risposta": str(parsed.get("risposta") or "Coordinamento operativo completato."),
-            "dati": {
-                "priorita_consigliata": parsed.get("priorita_consigliata", "MEDIA"),
-                "ticket_attivi": len(tickets_aperti),
-                "azioni_hitl_pendenti": len(azioni_pendenti),
-            },
-            "consulto_peer": peer,
-        }
-    except Exception:
-        return {
-            "risposta": (
-                f"Quadro Operativo: {len(tickets_aperti)} ticket attivi in lavorazione e "
-                f"{len(azioni_pendenti)} azioni HITL da confermare nei verbali."
-            ),
-            "dati": {"ticket_attivi": len(tickets_aperti), "azioni_hitl_pendenti": len(azioni_pendenti)},
-            "consulto_peer": None,
-        }
+    return run_peer_specialist(
+        prompt=prompt,
+        caller="agente_operativo",
+        allowed_peers=AGENTI_CONSULTABILI,
+        default_response="Coordinamento operativo completato.",
+        fallback_response=(
+            f"Quadro Operativo: {len(tickets_aperti)} ticket attivi in lavorazione e "
+            f"{len(azioni_pendenti)} azioni HITL da confermare nei verbali."
+        ),
+        fallback_data={
+            "ticket_attivi": len(tickets_aperti),
+            "azioni_hitl_pendenti": len(azioni_pendenti),
+        },
+        data_builder=lambda parsed: {
+            "priorita_consigliata": parsed.get("priorita_consigliata", "MEDIA"),
+            "ticket_attivi": len(tickets_aperti),
+            "azioni_hitl_pendenti": len(azioni_pendenti),
+        },
+        username=user.username if user else "sistema",
+    )

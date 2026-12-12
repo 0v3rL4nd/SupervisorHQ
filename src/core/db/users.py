@@ -4,25 +4,21 @@ import sqlite3
 from datetime import datetime
 from typing import Any, Optional
 
-from src.core.db.connection import (
-    TZ_ROME,
-    get_connection,
-    hash_password,
-    normalizza_ruolo_db,
-    verifica_password,
-)
+from src.core.config import TZ_ROME, normalize_role
+from src.core.db import connection as db_conn
+from src.core.security.passwords import hash_password, verify_password
 
 
 def autentica_dipendente(username: str, password: str) -> Optional[dict]:
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         row = conn.execute("SELECT * FROM dipendenti WHERE username = ?", (username,)).fetchone()
-        if row and verifica_password(password, row["password_hash"]):
+        if row and verify_password(password, row["password_hash"]):
             return dict(row)
         return None
 
 
 def ottieni_dipendente(username: str) -> Optional[dict]:
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         row = conn.execute(
             """
             SELECT id, username, nome_completo, ruolo, reparto,
@@ -36,7 +32,7 @@ def ottieni_dipendente(username: str) -> Optional[dict]:
 
 
 def lista_dipendenti() -> list[dict]:
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         rows = conn.execute(
             """
             SELECT id, username, nome_completo, ruolo, reparto,
@@ -50,7 +46,7 @@ def lista_dipendenti() -> list[dict]:
 
 def ottieni_assegnazioni_dipendente(username: str) -> list[dict[str, str]]:
     """Restituisce tutte le coppie (ruolo, reparto) dell'utente, con fallback su `dipendenti`."""
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         try:
             rows = conn.execute(
                 "SELECT ruolo, reparto FROM dipendenti_ruoli WHERE username = ? ORDER BY id ASC",
@@ -61,14 +57,14 @@ def ottieni_assegnazioni_dipendente(username: str) -> list[dict[str, str]]:
 
         if rows:
             return [
-                {"ruolo": normalizza_ruolo_db(r["ruolo"]), "reparto": (r["reparto"] or "Generale").strip()}
+                {"ruolo": normalize_role(r["ruolo"]), "reparto": (r["reparto"] or "Generale").strip()}
                 for r in rows
             ]
 
         dip = conn.execute("SELECT ruolo, reparto FROM dipendenti WHERE username = ?", (username,)).fetchone()
         if not dip:
             return []
-        return [{"ruolo": normalizza_ruolo_db(dip["ruolo"]), "reparto": (dip["reparto"] or "Generale").strip()}]
+        return [{"ruolo": normalize_role(dip["ruolo"]), "reparto": (dip["reparto"] or "Generale").strip()}]
 
 
 def imposta_assegnazioni_dipendente(username: str, assegnazioni: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -76,7 +72,7 @@ def imposta_assegnazioni_dipendente(username: str, assegnazioni: list[dict[str, 
     pulite: list[dict[str, str]] = []
     viste: set[tuple[str, str]] = set()
     for item in assegnazioni:
-        ruolo = normalizza_ruolo_db(item.get("ruolo"))
+        ruolo = normalize_role(item.get("ruolo"))
         reparto = (item.get("reparto") or "Generale").strip()
         if (ruolo, reparto) not in viste:
             viste.add((ruolo, reparto))
@@ -85,7 +81,7 @@ def imposta_assegnazioni_dipendente(username: str, assegnazioni: list[dict[str, 
     if not pulite:
         raise ValueError("Un dipendente deve avere almeno una assegnazione (ruolo, reparto).")
 
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         conn.execute("DELETE FROM dipendenti_ruoli WHERE username = ?", (username,))
         conn.executemany(
             "INSERT INTO dipendenti_ruoli (username, ruolo, reparto) VALUES (?, ?, ?)",
@@ -101,7 +97,7 @@ def imposta_assegnazioni_dipendente(username: str, assegnazioni: list[dict[str, 
 
 
 def aggiorna_google_dipendente(username: str, token_path: str, email_google: Optional[str] = None) -> bool:
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         if email_google:
             cursor = conn.execute(
                 """
@@ -134,12 +130,12 @@ def crea_dipendente(
     if len((password or "").strip()) < 8:
         raise ValueError("La password deve contenere almeno 8 caratteri.")
 
-    ruolo_norm = normalizza_ruolo_db(ruolo)
+    ruolo_norm = normalize_role(ruolo)
     reparto_clean = (reparto or "Generale").strip() or "Generale"
     nome_clean = (nome_completo or uname).strip() or uname
     pwd_hash = hash_password(password.strip())
 
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         esistente = conn.execute(
             "SELECT 1 FROM dipendenti WHERE LOWER(username) = ?",
             (uname.lower(),),
@@ -178,7 +174,7 @@ def elimina_dipendente(username: str) -> bool:
     if not uname:
         return False
     now_str = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         conn.execute("DELETE FROM dipendenti_ruoli WHERE username = ?", (uname,))
         conn.execute("DELETE FROM account_lockouts WHERE LOWER(username) = ?", (uname.lower(),))
         conn.execute(

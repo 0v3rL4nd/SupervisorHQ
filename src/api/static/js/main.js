@@ -1,4 +1,5 @@
 import { apiFetch, getToken, setToken, clearToken, fetchCapabilities } from './api.js';
+import { clearCurrentCaps } from './session.js';
 import {
     caricaCatalogoClienti,
     inviaPraticaCliente,
@@ -11,12 +12,13 @@ import {
     ripristinaPolicyDefault,
     caricaSessioniSoc,
 } from './capabilities_ui.js';
-import { caricaStoricoChatInterna } from './admin_inbox_chat.js';
+import { caricaStoricoChatInterna } from './admin_chat.js';
 import {
     caricaTuttiDatiAdmin,
     sincronizzaInbox,
     caricaTicket,
     renderTicket,
+    inizializzaFattureUI,
     creaFattura,
     creaSoluzioneAdmin,
     caricaDocumenti,
@@ -117,6 +119,7 @@ export function gestisciSessioneScaduta(
     messaggio = 'Sessione scaduta o revocata. Effettua nuovamente il login.'
 ) {
     clearToken();
+    clearCurrentCaps();
     mostraVista('view_login');
     const err = document.getElementById('login_err');
     if (err) {
@@ -153,15 +156,16 @@ async function eseguiLogout() {
             await apiFetch('/api/v1/auth/logout', { method: 'POST' }, true);
         }
     } catch {
-        // Procede comunque con la pulizia della sessione locale
+        // Proceed with local cleanup even if backend logout fails
     } finally {
         clearToken();
+        clearCurrentCaps();
         mostraVista('view_client');
     }
 }
 
-window.addEventListener('shq:unauthorized', () => {
-    gestisciSessioneScaduta();
+window.addEventListener('shq:unauthorized', (e) => {
+    gestisciSessioneScaduta(e?.detail?.message);
 });
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -175,6 +179,7 @@ document.addEventListener('DOMContentLoaded', () => {
     mostraVista('view_client');
     caricaCatalogoClienti();
     inizializzaEventiClient();
+    inizializzaFattureUI();
 
     document.getElementById('btn_vista_clienti')?.addEventListener('click', () => {
         mostraVista('view_client');
@@ -202,20 +207,20 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 
-    // Pulsante rapido dal widget Bento HITL -> apre Coda Azioni HITL
+    // Quick shortcut from HITL Bento widget -> opens HITL action queue
     document.getElementById('btn_goto_verbali')?.addEventListener('click', () => {
         attivaTab('tab_verbali');
         cambiaSottoVistaVerbali('sub_verbali_coda');
     });
 
-    // Tendina sotto-pagine Verbali & HITL
+    // Meeting Minutes & HITL subview selectors
     document.getElementById('verbali_subview_select')?.addEventListener('change', (e) => {
         cambiaSottoVistaVerbali(e.target.value);
     });
     document.getElementById('filtro_azioni_stato')?.addEventListener('change', () => renderAzioniVerbali());
     document.getElementById('filtro_azioni_tipo')?.addEventListener('change', () => renderAzioniVerbali());
 
-    // Archivio Documenti
+    // Company Documents Archive
     document.getElementById('btn_refresh_documenti')?.addEventListener('click', caricaDocumenti);
     document.getElementById('btn_upload_documento')?.addEventListener('click', caricaNuovoDocumento);
     document.getElementById('filtro_documenti')?.addEventListener('input', renderDocumenti);

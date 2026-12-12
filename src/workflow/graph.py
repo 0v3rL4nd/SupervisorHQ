@@ -7,10 +7,10 @@ from src.agents.supervisor import (
     nodo_segreteria_coordinamento,
     nodo_segreteria_risposta,
 )
-from src.agents.admin_agent import nodo_amministrazione
+from src.agents.billing_agent import nodo_amministrazione
 from src.agents.sales_agent import nodo_commerciale
 from src.agents.support_agent import nodo_assistenza
-from src.agents.secretary_agent import nodo_agenda
+from src.agents.agenda_agent import nodo_agenda
 
 
 def rotta_dallo_smistamento(state: PraticaUfficioState) -> str:

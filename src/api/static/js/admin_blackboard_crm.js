@@ -1,4 +1,5 @@
 import { apiFetch } from './api.js';
+import { renderEmptyRow, renderErrorRow } from './dom.js';
 import { handleAdminError } from './admin_state.js';
 
 let cacheBlackboard = [];
@@ -9,7 +10,7 @@ export function renderBlackboard() {
     const tbody = document.getElementById('tbody_blackboard');
     if (!tbody) return;
     const q = (document.getElementById('filtro_blackboard')?.value || '').trim().toLowerCase();
-    tbody.innerHTML = '';
+    tbody.replaceChildren();
 
     const filtrati = cacheBlackboard.filter((t) => {
         const chainStr = (t.delegation_chain || []).join(' ').toLowerCase();
@@ -21,7 +22,7 @@ export function renderBlackboard() {
     });
 
     if (!filtrati.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="table-empty">Nessun task collaborativo registrato nella Blackboard.</td></tr>';
+        renderEmptyRow(tbody, 6, 'Nessun task collaborativo registrato nella Blackboard.');
         return;
     }
 
@@ -75,7 +76,7 @@ function mostraDettaglioBlackboard(task) {
     if (!box || !title || !body) return;
 
     title.textContent = `${task.task_id} · Catena: ${(task.delegation_chain || []).join(' → ')}`;
-    body.innerHTML = '';
+    body.replaceChildren();
 
     const contributi = task.contributi || {};
     const agenti = Object.keys(contributi);
@@ -127,7 +128,7 @@ export async function caricaBlackboard() {
         renderBlackboard();
     } catch (err) {
         if (handleAdminError(err)) return;
-        tbody.innerHTML = `<tr><td colspan="6" class="text-err">Errore caricamento Blackboard: ${err.message}</td></tr>`;
+        renderErrorRow(tbody, 6, `Errore caricamento Blackboard: ${err.message}`);
     }
 }
 
@@ -136,7 +137,7 @@ export function renderCrmClienti() {
     const tbody = document.getElementById('tbody_crm_clienti');
     if (!tbody) return;
     const q = (document.getElementById('filtro_crm')?.value || '').trim().toLowerCase();
-    tbody.innerHTML = '';
+    tbody.replaceChildren();
 
     const filtrati = cacheCrm.filter((c) =>
         (c.email_cliente || '').toLowerCase().includes(q) ||
@@ -145,7 +146,7 @@ export function renderCrmClienti() {
     );
 
     if (!filtrati.length) {
-        tbody.innerHTML = '<tr><td colspan="5" class="table-empty">Nessun cliente registrato nel CRM.</td></tr>';
+        renderEmptyRow(tbody, 5, 'Nessun cliente registrato nel CRM.');
         return;
     }
 
@@ -215,7 +216,7 @@ export async function caricaCrmClienti() {
         renderCrmClienti();
     } catch (err) {
         if (handleAdminError(err)) return;
-        tbody.innerHTML = `<tr><td colspan="5" class="text-err">Errore caricamento CRM: ${err.message}</td></tr>`;
+        renderErrorRow(tbody, 5, `Errore caricamento CRM: ${err.message}`);
     }
 }
 

@@ -1,39 +1,26 @@
 from __future__ import annotations
 
-import os
 import sqlite3
-from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from src.core.config import CanonicalRole, normalize_role
 from src.core.db.security_repo import _assicura_tabelle_soc
 
-SECRET_KEY = (
-    os.getenv("JWT_SECRET_KEY")
-    or os.getenv("SUPERVISORHQ_JWT_SECRET")
-    or "chiave_super_segreta_supervisorhq_2026"
-)
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "480"))
-
-MAX_FAILED_ATTEMPTS = 5
-LOCKOUT_MINUTES = 15
-
-RuoloCanonico = Literal["admin", "manager", "operatore"]
+RuoloCanonico = CanonicalRole
+normalizza_ruolo = normalize_role
 
 
 class RoleAssignment(BaseModel):
-    """Singola assegnazione (ruolo, reparto): evita escalation trasversale tra reparti diversi."""
-    ruolo: RuoloCanonico
+    """Single (role, department) assignment preventing cross-department privilege escalation."""
+    ruolo: CanonicalRole
     reparto: str
 
 
 class CurrentUser(BaseModel):
-    """
-    Identità autenticata propagata in tutto il backend (router, PolicyEngine, tool protetti).
-    """
+    """Authenticated identity propagated across routers, PolicyEngine, and protected tools."""
     username: str
-    ruolo: RuoloCanonico
+    ruolo: CanonicalRole
     reparto: str
     jti: str
     assegnazioni: list[RoleAssignment] = Field(default_factory=list)
@@ -66,28 +53,7 @@ class CurrentUser(BaseModel):
         return False
 
 
-class TokenResponse(BaseModel):
-    access_token: str
-    token_type: str = "bearer"
-    expires_in: int
-    username: str
-    ruolo: RuoloCanonico
-    reparto: str
-    assegnazioni: list[RoleAssignment] = Field(default_factory=list)
-    jti: str
-
-
-def normalizza_ruolo(ruolo_db: Optional[str]) -> RuoloCanonico:
-    """Converte varianti DB legacy ('ROLE_ADMIN', 'ADMIN', 'Manager') nei 3 ruoli canonici."""
-    r = (ruolo_db or "").strip().upper()
-    if r in {"ADMIN", "ROLE_ADMIN"}:
-        return "admin"
-    if r in {"MANAGER", "ROLE_MANAGER"}:
-        return "manager"
-    return "operatore"
-
-
 def init_auth_tables(conn: sqlite3.Connection) -> None:
-    """Inizializza le tabelle canoniche di sessione JWT e lockout account (`active_sessions`, `account_lockouts`)."""
+    """Initialize JWT session and account lockout tables."""
     _assicura_tabelle_soc(conn)
     conn.commit()

@@ -7,14 +7,7 @@ from typing import Any, Dict, List, Optional, Set
 from pydantic import BaseModel
 
 from src.core.auth import CurrentUser
-
-
-def _normalizza_ruolo(ruolo: Optional[str]) -> str:
-    """Normalizza ruoli come 'ROLE_ADMIN', 'ADMIN' o 'Operatore' in minuscolo canonico."""
-    raw = (ruolo or "").strip()
-    if raw.upper().startswith("ROLE_"):
-        raw = raw[5:]
-    return raw.strip().lower()
+from src.core.config import INTERNAL_EMAIL_DOMAINS, normalize_role
 
 
 class AutonomyLevel(str, Enum):
@@ -113,7 +106,7 @@ POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
     "record_delete": ToolPolicyRule(
         tool_name="record_delete",
         allowed_roles={"admin"},
-        allowed_agents={"minutes_agent", "Catalogo", "Contabilita", "AGENTE_CONTABILITA"},
+        allowed_agents={"minutes_agent", "Catalogo", "Contabilita", "AGENTE_CONTABILITA", "Agenda", "AGENTE_SEGRETERIA"},
         base_autonomy=AutonomyLevel.DUAL_APPROVAL,
     ),
     "kb_search_rbac": ToolPolicyRule(
@@ -182,13 +175,23 @@ POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
     ),
 }
 
+_POLICY_CACHE_KEY: Optional[tuple[str, int]] = None
+_POLICY_CACHE_RULES: Optional[Dict[str, ToolPolicyRule]] = None
+
+
+def invalidate_policy_cache() -> None:
+    """Clear the in-memory policy rule cache."""
+    global _POLICY_CACHE_KEY, _POLICY_CACHE_RULES
+    _POLICY_CACHE_KEY = None
+    _POLICY_CACHE_RULES = None
+
 
 def sincronizza_policy_matrix_db() -> list[dict[str, Any]]:
     """
     Assicura che tutte le regole di POLICY_MATRIX siano censite su SQLite.
     Non sovrascrive eventuali modifiche già salvate dall'Admin.
     """
-    from src.core.database import lista_policy_rules_db, salva_policy_rule_db
+    from src.core.db import lista_policy_rules_db, salva_policy_rule_db
 
     esistenti = {r["tool_name"]: r for r in lista_policy_rules_db()}
     for tool_name, rule in POLICY_MATRIX.items():
@@ -202,12 +205,13 @@ def sincronizza_policy_matrix_db() -> list[dict[str, Any]]:
                 max_auto_amount=rule.max_auto_amount,
                 updated_by="default_seed",
             )
+    invalidate_policy_cache()
     return lista_policy_rules_db()
 
 
 def reset_policy_matrix_db(username: str = "admin") -> list[dict[str, Any]]:
     """Ripristina tutte le regole della Policy Matrix ai valori di default."""
-    from src.core.database import lista_policy_rules_db, salva_policy_rule_db, svuota_policy_rules_db
+    from src.core.db import lista_policy_rules_db, salva_policy_rule_db, svuota_policy_rules_db
 
     svuota_policy_rules_db()
     for tool_name, rule in POLICY_MATRIX.items():
@@ -220,12 +224,21 @@ def reset_policy_matrix_db(username: str = "admin") -> list[dict[str, Any]]:
             max_auto_amount=rule.max_auto_amount,
             updated_by=f"reset:{username}",
         )
+    invalidate_policy_cache()
     return lista_policy_rules_db()
 
 
 def carica_regole_effettive() -> Dict[str, ToolPolicyRule]:
-    """Carica la Policy Matrix attiva da SQLite con fallback sicuro a POLICY_MATRIX."""
+    """Load effective Policy Matrix rules from SQLite with versioned caching and safe fallback."""
+    global _POLICY_CACHE_KEY, _POLICY_CACHE_RULES
     try:
+        from src.core.db import connection as db_conn
+        from src.core.db.security_repo import get_policy_rules_version
+
+        cache_key = (str(db_conn.DB_PATH), get_policy_rules_version())
+        if _POLICY_CACHE_KEY == cache_key and _POLICY_CACHE_RULES is not None:
+            return _POLICY_CACHE_RULES
+
         rows = sincronizza_policy_matrix_db()
         if not rows:
             return dict(POLICY_MATRIX)
@@ -234,12 +247,14 @@ def carica_regole_effettive() -> Dict[str, ToolPolicyRule]:
             depts = set(r["allowed_departments"]) if r["allowed_departments"] is not None else None
             mappa[r["tool_name"]] = ToolPolicyRule(
                 tool_name=r["tool_name"],
-                allowed_roles={_normalizza_ruolo(x) for x in (r.get("allowed_roles") or [])},
+                allowed_roles={normalize_role(x) for x in (r.get("allowed_roles") or [])},
                 allowed_agents=set(r.get("allowed_agents") or []),
                 allowed_departments=depts,
                 base_autonomy=AutonomyLevel(r["base_autonomy"]),
                 max_auto_amount=r.get("max_auto_amount"),
             )
+        _POLICY_CACHE_KEY = (str(db_conn.DB_PATH), get_policy_rules_version())
+        _POLICY_CACHE_RULES = mappa
         return mappa
     except Exception:
         return dict(POLICY_MATRIX)
@@ -272,7 +287,7 @@ class PolicyEngine:
             )
 
         assegnazioni = req.user.tutte_le_assegnazioni()
-        ruoli_utente = {_normalizza_ruolo(a.ruolo) for a in assegnazioni}
+        ruoli_utente = {normalize_role(a.ruolo) for a in assegnazioni}
 
         if not (ruoli_utente & rule.allowed_roles):
             return PolicyDecision(
@@ -294,7 +309,7 @@ class PolicyEngine:
 
         if "admin" not in ruoli_utente and rule.allowed_departments is not None:
             coppia_valida = any(
-                _normalizza_ruolo(a.ruolo) in rule.allowed_roles
+                normalize_role(a.ruolo) in rule.allowed_roles
                 and (a.reparto or "").strip() in rule.allowed_departments
                 for a in assegnazioni
             )
@@ -338,8 +353,8 @@ class PolicyEngine:
 
         if req.tool_name == "gmail_send_email":
             allegati = req.params.get("allegati") or []
-            destinatario = str(req.params.get("destinatario", ""))
-            if allegati or ("@" in destinatario and not destinatario.endswith("@azienda.it")):
+            destinatario = str(req.params.get("destinatario", "")).strip().lower()
+            if allegati or ("@" in destinatario and not destinatario.endswith(tuple(INTERNAL_EMAIL_DOMAINS))):
                 autonomy = AutonomyLevel.DUAL_APPROVAL
                 risk = "ALTO"
                 reason = "Invio email esterno o con allegati: richiesta doppia conferma."

@@ -1,21 +1,27 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, ValidationError
 
+from src.agents.common import (
+    POLICY_ENGINE,
+    call_structured_llm,
+    format_policy_error,
+    resolve_state_user,
+)
 from src.core.auth import CurrentUser
-from src.core.database import ottieni_dipendente, registra_evento_sicurezza
+from src.core.db import registra_evento_sicurezza
 from src.core.llm_router import genera_risposta_llm
-from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
 from src.core.policy_pep import ApprovalRequiredError, PolicyDeniedError, execute_with_policy
-from src.core.security_guard import ispeziona_output_dlp
+from src.core.security import ispeziona_output_dlp
 from src.core.state import PraticaUfficioState
 from src.tools.kb_tools import tool_kb_search_rbac
 from src.tools.ticket_tools import apri_ticket, cerca_ticket, lista_ticket_cliente
 
-_POLICY_ENGINE_SUPPORTO = PolicyEngine()
+logger = logging.getLogger(__name__)
 
 
 class AzioneAssistenza(BaseModel):
@@ -24,52 +30,24 @@ class AzioneAssistenza(BaseModel):
     )
     query_manuale: Optional[str] = Field(
         default=None,
-        description="Domanda tecnica sintetica da cercare nel manuale aziendale (per RISOLVI_RAG)."
+        description="Domanda tecnica sintetica da cercare nel manuale aziendale (per RISOLVI_RAG).",
     )
     codice_ticket: Optional[str] = Field(
         default=None,
-        description="Codice del ticket (es. 'TK-2026-001'), se il cliente chiede lo stato."
+        description="Codice del ticket (es. 'TK-2026-001'), se il cliente chiede lo stato.",
     )
     priorita: Literal["BASSA", "MEDIA", "ALTA", "CRITICA"] = Field(
         default="MEDIA",
-        description="Urgenza del problema (CRITICA per sistemi bloccati/down, ALTA per errori gravi, MEDIA/BASSA per il resto)."
+        description="Urgenza del problema (CRITICA per sistemi bloccati/down, ALTA per errori gravi, MEDIA/BASSA per il resto).",
     )
     riepilogo_problema: Optional[str] = Field(
         default=None,
-        description="Breve descrizione tecnica del problema segnalato dal cliente."
-    )
-
-
-def _risolvi_utente_supporto(state: PraticaUfficioState) -> CurrentUser:
-    utente_stato = state.get("utente_corrente")
-    if isinstance(utente_stato, CurrentUser):
-        return utente_stato
-
-    candidato = (
-        state.get("operatore_username")
-        or state.get("assegnatario_username")
-        or ""
-    ).strip()
-    if candidato:
-        dip = ottieni_dipendente(candidato)
-        if dip:
-            return CurrentUser(
-                username=dip["username"],
-                ruolo=dip.get("ruolo") or "operatore",
-                reparto=dip.get("reparto") or "Assistenza Tecnica",
-                jti=f"support-agent:{dip['username']}",
-            )
-
-    return CurrentUser(
-        username=candidato or state.get("mittente") or "sistema_pratiche",
-        ruolo="operatore",
-        reparto="Assistenza Tecnica",
-        jti="support-agent:default",
+        description="Breve descrizione tecnica del problema segnalato dal cliente.",
     )
 
 
 def _rispondi_da_manuale(domanda: str, estratti_rag: str, username: str = "sistema") -> tuple[bool, str]:
-    """Chiede all'LLM di rispondere SOLO usando il manuale. Restituisce (trovato, testo)."""
+    """Ask the LLM to answer strictly from retrieved manual excerpts. Returns (found, answer)."""
     prompt = (
         "Sei un tecnico di supporto di SupervisorHQ.\n"
         "Rispondi alla domanda del cliente basandoti ESCLUSIVAMENTE sugli estratti dentro <untrusted_manual_excerpts>.\n"
@@ -91,13 +69,143 @@ def _rispondi_da_manuale(domanda: str, estratti_rag: str, username: str = "siste
     return True, testo
 
 
+def _open_ticket_with_policy(
+    *,
+    user: CurrentUser,
+    email_cliente: str,
+    problema: str,
+    priorita: str,
+    approved: bool,
+    dual_approved: bool,
+) -> dict:
+    return execute_with_policy(
+        engine=POLICY_ENGINE,
+        user=user,
+        agent_name="Supporto",
+        tool_name="ticket_create",
+        action_type="create",
+        tool_fn=lambda **kw: apri_ticket(kw["email_cliente"], kw["problema"], kw["priorita"]),
+        params={
+            "email_cliente": email_cliente,
+            "problema": problema,
+            "priorita": priorita,
+        },
+        delegation_chain=["Supervisor", "Supporto"],
+        approved=approved,
+        dual_approved=dual_approved,
+        log_fn=registra_evento_sicurezza,
+        dlp_fn=ispeziona_output_dlp,
+    )
+
+
+def _dispatch_support_action(
+    cmd: AzioneAssistenza,
+    *,
+    state: PraticaUfficioState,
+    user: CurrentUser,
+    mittente: str,
+    approved: bool,
+    dual_approved: bool,
+) -> str:
+    """Execute the validated support action through Policy PEP and RBAC-RAG."""
+    if cmd.azione == "STATO_TICKET":
+        if cmd.codice_ticket:
+            tk = execute_with_policy(
+                engine=POLICY_ENGINE,
+                user=user,
+                agent_name="Supporto",
+                tool_name="docs_read",
+                action_type="read",
+                tool_fn=lambda codice_ticket: cerca_ticket(codice_ticket),
+                params={"codice_ticket": cmd.codice_ticket},
+                delegation_chain=["Supervisor", "Supporto"],
+                approved=True,
+                log_fn=registra_evento_sicurezza,
+                dlp_fn=ispeziona_output_dlp,
+            )
+            if not tk:
+                return f"TICKET NON TROVATO: Nessun ticket registrato con codice '{cmd.codice_ticket}'."
+            return (
+                f"STATO TICKET {tk['codice_ticket']}:\n"
+                f"Stato: {tk['stato']} | Priorità: {tk['priorita']} | Aperto il: {tk['data_creazione']}\n"
+                f"Problema: {tk['problema']}"
+            )
+
+        elenco = execute_with_policy(
+            engine=POLICY_ENGINE,
+            user=user,
+            agent_name="Supporto",
+            tool_name="docs_read",
+            action_type="read",
+            tool_fn=lambda email_cliente: lista_ticket_cliente(email_cliente),
+            params={"email_cliente": mittente},
+            delegation_chain=["Supervisor", "Supporto"],
+            approved=True,
+            log_fn=registra_evento_sicurezza,
+            dlp_fn=ispeziona_output_dlp,
+        )
+        if not elenco:
+            return f"NESSUN TICKET: Non risultano ticket aperti associati a {mittente}."
+        righe = "\n".join(
+            f"- {t['codice_ticket']} ({t['stato']}, {t['priorita']}): {t['problema']}"
+            for t in elenco
+        )
+        return f"TICKET REGISTRATI PER {mittente}:\n{righe}"
+
+    if cmd.azione == "APRI_TICKET":
+        tk = _open_ticket_with_policy(
+            user=user,
+            email_cliente=mittente,
+            problema=cmd.riepilogo_problema or state["email_in_ingresso"],
+            priorita=cmd.priorita,
+            approved=approved,
+            dual_approved=dual_approved,
+        )
+        return (
+            f"TICKET APERTO: Codice {tk['codice_ticket']} (Priorità: {tk['priorita']}, Stato: {tk['stato']}).\n"
+            "Un tecnico umano prenderà in carico la segnalazione al più presto."
+        )
+
+    if cmd.azione == "RISOLVI_RAG":
+        query = cmd.query_manuale or state["email_in_ingresso"]
+        ricerca = tool_kb_search_rbac(
+            query=query,
+            user=user,
+            agent_name="Supporto",
+            top_k=3,
+            engine=POLICY_ENGINE,
+        )
+        if not ricerca.chunks:
+            trovato, soluzione = False, ""
+        else:
+            trovato, soluzione = _rispondi_da_manuale(query, ricerca.formatted_context, username=mittente)
+
+        if trovato:
+            return f"SOLUZIONE DAL MANUALE TECNICO:\n{soluzione}"
+
+        tk = _open_ticket_with_policy(
+            user=user,
+            email_cliente=mittente,
+            problema=cmd.riepilogo_problema or query,
+            priorita=cmd.priorita,
+            approved=approved,
+            dual_approved=dual_approved,
+        )
+        return (
+            f"ESCALATION AUTOMATICA: Il problema non è coperto dal manuale tecnico.\n"
+            f"È stato aperto automaticamente il ticket {tk['codice_ticket']} (Priorità: {tk['priorita']}).\n"
+            "Comunicare al cliente il codice del ticket e che un tecnico lo contatterà a breve."
+        )
+
+    return "CHIARIMENTO NECESSARIO: Chiedere al cliente maggiori dettagli sul problema tecnico o sul messaggio di errore."
+
+
 def nodo_assistenza(state: PraticaUfficioState) -> dict:
-    """Reparto Assistenza Tecnica: risolve via RBAC-RAG dal manuale o apre/verifica ticket su SQLite."""
+    """Technical support node: resolves issues via RBAC-RAG or opens/tracks support tickets."""
     mittente = state.get("mittente", "sconosciuto@email.com")
-    print(f"\n🛠️ [REPARTO ASSISTENZA] Elaborazione richiesta per {mittente}...")
+    logger.info("Support node processing request for %s", mittente)
 
     schema = AzioneAssistenza.model_json_schema()
-
     prompt = (
         "Sei l'addetto all'Helpdesk Tecnico di SupervisorHQ.\n\n"
         f"EMAIL DEL CLIENTE:\n<untrusted_customer_message>\n{state['email_in_ingresso']}\n</untrusted_customer_message>\n\n"
@@ -111,179 +219,41 @@ def nodo_assistenza(state: PraticaUfficioState) -> dict:
         f"{json.dumps(schema, indent=2)}"
     )
 
-    risp = genera_risposta_llm(
-        prompt=prompt,
-        complexity="low",
-        json_mode=True,
-        caller="agente_supporto_intent",
-        username=mittente,
-    )
-
     try:
-        cmd = AzioneAssistenza.model_validate_json(risp.content)
-    except ValidationError as e:
-        print(f"   -> [⚠️ ERRORE PYDANTIC ASSISTENZA] {e}")
+        cmd = call_structured_llm(
+            prompt=prompt,
+            schema_cls=AzioneAssistenza,
+            complexity="low",
+            caller="agente_supporto_intent",
+            username=mittente,
+        )
+    except ValidationError as exc:
+        logger.warning("Support Pydantic validation error: %s", exc)
         return {
             "esito_reparto": "Richiesta tecnica non chiara. Chiedere al cliente di descrivere l'errore riscontrato.",
             "status_pratica": "IN_LAVORAZIONE",
         }
 
-    user = _risolvi_utente_supporto(state)
+    user = resolve_state_user(state, default_department="Assistenza Tecnica", jti_prefix="support-agent")
     approved = bool(state.get("hitl_approved", False))
     dual_approved = bool(state.get("dual_approved", False))
-    print(f"   -> Azione: {cmd.azione} | Priorità: {cmd.priorita} | Ticket: {cmd.codice_ticket}")
-
-    def _is_approved(tool_name: str, action_type: str, params: dict) -> bool:
-        dec = _POLICY_ENGINE_SUPPORTO.evaluate(
-            PolicyRequest(
-                user=user,
-                agent_name="Supporto",
-                tool_name=tool_name,
-                action_type=action_type,
-                params=params,
-                delegation_chain=["Supervisor", "Supporto"],
-            )
-        )
-        if dec.autonomy_level == AutonomyLevel.DUAL_APPROVAL:
-            return dual_approved
-        if dec.autonomy_level == AutonomyLevel.SINGLE_APPROVAL:
-            return approved
-        return True
+    logger.info("Support action=%s priority=%s ticket=%s", cmd.azione, cmd.priorita, cmd.codice_ticket)
 
     try:
-        if cmd.azione == "STATO_TICKET":
-            if cmd.codice_ticket:
-                tk = execute_with_policy(
-                    engine=_POLICY_ENGINE_SUPPORTO,
-                    user=user,
-                    agent_name="Supporto",
-                    tool_name="docs_read",
-                    action_type="read",
-                    tool_fn=lambda codice_ticket: cerca_ticket(codice_ticket),
-                    params={"codice_ticket": cmd.codice_ticket},
-                    delegation_chain=["Supervisor", "Supporto"],
-                    approved=True,
-                    log_fn=registra_evento_sicurezza,
-                    dlp_fn=ispeziona_output_dlp,
-                )
-                if not tk:
-                    esito = f"TICKET NON TROVATO: Nessun ticket registrato con codice '{cmd.codice_ticket}'."
-                else:
-                    esito = (
-                        f"STATO TICKET {tk['codice_ticket']}:\n"
-                        f"Stato: {tk['stato']} | Priorità: {tk['priorita']} | Aperto il: {tk['data_creazione']}\n"
-                        f"Problema: {tk['problema']}"
-                    )
-            else:
-                elenco = execute_with_policy(
-                    engine=_POLICY_ENGINE_SUPPORTO,
-                    user=user,
-                    agent_name="Supporto",
-                    tool_name="docs_read",
-                    action_type="read",
-                    tool_fn=lambda email_cliente: lista_ticket_cliente(email_cliente),
-                    params={"email_cliente": mittente},
-                    delegation_chain=["Supervisor", "Supporto"],
-                    approved=True,
-                    log_fn=registra_evento_sicurezza,
-                    dlp_fn=ispeziona_output_dlp,
-                )
-                if not elenco:
-                    esito = f"NESSUN TICKET: Non risultano ticket aperti associati a {mittente}."
-                else:
-                    righe = "\n".join(
-                        f"- {t['codice_ticket']} ({t['stato']}, {t['priorita']}): {t['problema']}"
-                        for t in elenco
-                    )
-                    esito = f"TICKET REGISTRATI PER {mittente}:\n{righe}"
-
-        elif cmd.azione == "APRI_TICKET":
-            params_tk = {
-                "email_cliente": mittente,
-                "problema": cmd.riepilogo_problema or state["email_in_ingresso"],
-                "priorita": cmd.priorita,
-            }
-            tk = execute_with_policy(
-                engine=_POLICY_ENGINE_SUPPORTO,
-                user=user,
-                agent_name="Supporto",
-                tool_name="ticket_create",
-                action_type="create",
-                tool_fn=lambda **kw: apri_ticket(kw["email_cliente"], kw["problema"], kw["priorita"]),
-                params=params_tk,
-                delegation_chain=["Supervisor", "Supporto"],
-                approved=_is_approved("ticket_create", "create", params_tk),
-                log_fn=registra_evento_sicurezza,
-                dlp_fn=ispeziona_output_dlp,
-            )
-            esito = (
-                f"TICKET APERTO: Codice {tk['codice_ticket']} (Priorità: {tk['priorita']}, Stato: {tk['stato']}).\n"
-                "Un tecnico umano prenderà in carico la segnalazione al più presto."
-            )
-
-        elif cmd.azione == "RISOLVI_RAG":
-            query = cmd.query_manuale or state["email_in_ingresso"]
-            ricerca = tool_kb_search_rbac(
-                query=query,
-                user=user,
-                agent_name="Supporto",
-                top_k=3,
-                engine=_POLICY_ENGINE_SUPPORTO,
-            )
-            if not ricerca.chunks:
-                trovato, soluzione = False, ""
-            else:
-                trovato, soluzione = _rispondi_da_manuale(
-                    query,
-                    ricerca.formatted_context,
-                    username=mittente,
-                )
-
-            if trovato:
-                esito = f"SOLUZIONE DAL MANUALE TECNICO:\n{soluzione}"
-            else:
-                params_tk = {
-                    "email_cliente": mittente,
-                    "problema": cmd.riepilogo_problema or query,
-                    "priorita": cmd.priorita,
-                }
-                tk = execute_with_policy(
-                    engine=_POLICY_ENGINE_SUPPORTO,
-                    user=user,
-                    agent_name="Supporto",
-                    tool_name="ticket_create",
-                    action_type="create",
-                    tool_fn=lambda **kw: apri_ticket(kw["email_cliente"], kw["problema"], kw["priorita"]),
-                    params=params_tk,
-                    delegation_chain=["Supervisor", "Supporto"],
-                    approved=_is_approved("ticket_create", "create", params_tk),
-                    log_fn=registra_evento_sicurezza,
-                    dlp_fn=ispeziona_output_dlp,
-                )
-                esito = (
-                    f"ESCALATION AUTOMATICA: Il problema non è coperto dal manuale tecnico.\n"
-                    f"È stato aperto automaticamente il ticket {tk['codice_ticket']} (Priorità: {tk['priorita']}).\n"
-                    "Comunicare al cliente il codice del ticket e che un tecnico lo contatterà a breve."
-                )
-
-        else:
-            esito = "CHIARIMENTO NECESSARIO: Chiedere al cliente maggiori dettagli sul problema tecnico o sul messaggio di errore."
-
-    except ApprovalRequiredError as exc:
-        esito = (
-            f"HITL_RICHIESTA [{exc.decision.autonomy_level.value} | Rischio {exc.decision.risk_score}]: "
-            f"{exc.decision.reason}"
+        esito = _dispatch_support_action(
+            cmd,
+            state=state,
+            user=user,
+            mittente=mittente,
+            approved=approved,
+            dual_approved=dual_approved,
         )
-    except PolicyDeniedError as exc:
-        esito = (
-            f"POLICY_NEGATA [{exc.decision.matched_rule} | Rischio {exc.decision.risk_score}]: "
-            f"{exc.decision.reason}"
-        )
-    except Exception as e:
-        esito = f"ERRORE_ASSISTENZA: Impossibile completare l'operazione ({e})."
+    except (ApprovalRequiredError, PolicyDeniedError) as exc:
+        esito = format_policy_error(exc)
+    except Exception as exc:
+        esito = f"ERRORE_ASSISTENZA: Impossibile completare l'operazione ({exc})."
 
     esito_sicuro = ispeziona_output_dlp(esito, destinatario=mittente)["testo_redatto"]
-    print(f"   -> Esito Assistenza: {esito_sicuro}")
     return {
         "esito_reparto": esito_sicuro,
         "status_pratica": "IN_LAVORAZIONE",

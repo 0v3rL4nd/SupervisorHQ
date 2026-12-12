@@ -1,405 +1,483 @@
 from __future__ import annotations
 
-from src.core.db.connection import get_connection, hash_password
+import logging
+import sqlite3
+from pathlib import Path
+
+from src.core.config import BASE_DIR, DEFAULT_DB_PATH
+from src.core.db import connection as db_conn
+from src.core.security.passwords import hash_password
+
+logger = logging.getLogger(__name__)
 
 
-def inizializza_database() -> None:
-    """
-    Crea tutte le tabelle applicative (dipendenti, ruoli multipli, soluzioni, email,
-    verbali, azioni HITL, fatture, audit log, policy_rules, active_sessions,
-    account_lockouts, ACL documenti, CRM, chat interna/portale, blackboard,
-    telemetria LLM, esecuzioni tool e log sync configurazioni) e popola il seed iniziale.
-    """
-    with get_connection() as conn:
-        cursor = conn.cursor()
+def _ensure_columns(cursor: sqlite3.Cursor, table: str, columns: tuple[tuple[str, str], ...]) -> None:
+    """Idempotently add missing columns to an existing SQLite table."""
+    existing = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col_name, col_def in columns:
+        if col_name not in existing:
+            cursor.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
-        # 1. Dipendenti
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS dipendenti (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                password_hash TEXT NOT NULL,
-                nome_completo TEXT NOT NULL,
-                ruolo TEXT NOT NULL DEFAULT 'operatore',
-                reparto TEXT NOT NULL,
-                email_aziendale TEXT,
-                google_token_path TEXT,
-                google_collegato INTEGER NOT NULL DEFAULT 0
-            )
-            """
+
+def _create_users_tables(cursor: sqlite3.Cursor) -> None:
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS dipendenti (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            nome_completo TEXT NOT NULL,
+            ruolo TEXT NOT NULL DEFAULT 'operatore',
+            reparto TEXT NOT NULL,
+            email_aziendale TEXT,
+            google_token_path TEXT,
+            google_collegato INTEGER NOT NULL DEFAULT 0
         )
-
-        colonne_dip = {row[1] for row in cursor.execute("PRAGMA table_info(dipendenti)").fetchall()}
-        for col_name, col_def in (
+        """
+    )
+    _ensure_columns(
+        cursor,
+        "dipendenti",
+        (
             ("email_aziendale", "TEXT"),
             ("google_token_path", "TEXT"),
             ("google_collegato", "INTEGER NOT NULL DEFAULT 0"),
-        ):
-            if col_name not in colonne_dip:
-                cursor.execute(f"ALTER TABLE dipendenti ADD COLUMN {col_name} {col_def}")
+        ),
+    )
 
-        # 2. Assegnazioni multi-ruolo per reparto (tabella ponte N:M)
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS dipendenti_ruoli (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL,
-                ruolo TEXT NOT NULL,
-                reparto TEXT NOT NULL,
-                UNIQUE(username, ruolo, reparto),
-                FOREIGN KEY (username) REFERENCES dipendenti(username) ON DELETE CASCADE
-            )
-            """
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS dipendenti_ruoli (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            ruolo TEXT NOT NULL,
+            reparto TEXT NOT NULL,
+            UNIQUE(username, ruolo, reparto),
+            FOREIGN KEY (username) REFERENCES dipendenti(username) ON DELETE CASCADE
         )
+        """
+    )
 
-        # 3. Catalogo Soluzioni Aziendali
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS soluzioni (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                titolo TEXT NOT NULL,
-                descrizione TEXT NOT NULL,
-                prezzo TEXT NOT NULL,
-                icona TEXT NOT NULL DEFAULT '🚀',
-                prompt_precompilato TEXT NOT NULL
-            )
-            """
-        )
 
-        # 4. Stato Email Elaborate (isolato per utente)
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS email_elaborate (
-                username TEXT NOT NULL,
-                msg_id TEXT NOT NULL,
-                stato_ai TEXT NOT NULL,
-                reparto_ai TEXT,
-                risposta_ai TEXT,
-                data_elaborazione TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (username, msg_id)
-            )
-            """
+def _create_catalog_and_email_tables(cursor: sqlite3.Cursor) -> None:
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS soluzioni (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            titolo TEXT NOT NULL,
+            descrizione TEXT NOT NULL,
+            prezzo TEXT NOT NULL,
+            icona TEXT NOT NULL DEFAULT '🚀',
+            prompt_precompilato TEXT NOT NULL
         )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS email_elaborate (
+            username TEXT NOT NULL,
+            msg_id TEXT NOT NULL,
+            stato_ai TEXT NOT NULL,
+            reparto_ai TEXT,
+            risposta_ai TEXT,
+            data_elaborazione TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (username, msg_id)
+        )
+        """
+    )
 
-        # 5. Verbali di Riunione e Azioni HITL collegate
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS verbali (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username_creatore TEXT NOT NULL,
-                titolo TEXT NOT NULL,
-                fonte TEXT NOT NULL DEFAULT 'TESTO',
-                testo_originale TEXT NOT NULL,
-                riepilogo TEXT,
-                data_creazione TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS verbali_azioni (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                verbale_id INTEGER NOT NULL,
-                tipo TEXT NOT NULL,
-                descrizione TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                stato TEXT NOT NULL DEFAULT 'DA_CONFERMARE',
-                esito TEXT,
-                data_creazione TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (verbale_id) REFERENCES verbali (id) ON DELETE CASCADE
-            )
-            """
-        )
 
-        colonne_az = {row[1] for row in cursor.execute("PRAGMA table_info(verbali_azioni)").fetchall()}
-        for col_name in ("eseguito_da", "data_esecuzione", "assegnatario_username", "agente_competente"):
-            if col_name not in colonne_az:
-                cursor.execute(f"ALTER TABLE verbali_azioni ADD COLUMN {col_name} TEXT")
-
-        # 6. Registro Fatture Attive (USCITA) e Passive (ENTRATA) agganciate al richiedente
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS fatture (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                numero_fattura TEXT UNIQUE NOT NULL,
-                importo REAL NOT NULL,
-                stato TEXT NOT NULL DEFAULT 'DA_PAGARE',
-                direzione TEXT NOT NULL DEFAULT 'USCITA',
-                email_cliente TEXT,
-                creato_da TEXT,
-                descrizione TEXT,
-                data_emissione TEXT,
-                data_scadenza TEXT
-            )
-            """
+def _create_minutes_tables(cursor: sqlite3.Cursor) -> None:
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS verbali (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username_creatore TEXT NOT NULL,
+            titolo TEXT NOT NULL,
+            fonte TEXT NOT NULL DEFAULT 'TESTO',
+            testo_originale TEXT NOT NULL,
+            riepilogo TEXT,
+            data_creazione TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-        colonne_fat = {row[1] for row in cursor.execute("PRAGMA table_info(fatture)").fetchall()}
-        for col_name, col_def in (
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS verbali_azioni (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            verbale_id INTEGER NOT NULL,
+            tipo TEXT NOT NULL,
+            descrizione TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            stato TEXT NOT NULL DEFAULT 'DA_CONFERMARE',
+            esito TEXT,
+            data_creazione TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (verbale_id) REFERENCES verbali (id) ON DELETE CASCADE
+        )
+        """
+    )
+    _ensure_columns(
+        cursor,
+        "verbali_azioni",
+        (
+            ("eseguito_da", "TEXT"),
+            ("data_esecuzione", "TEXT"),
+            ("assegnatario_username", "TEXT"),
+            ("agente_competente", "TEXT"),
+        ),
+    )
+
+
+def ensure_fatture_table(conn: sqlite3.Connection) -> None:
+    """Create and migrate the unified `fatture` table."""
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS fatture (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            numero_fattura TEXT UNIQUE NOT NULL,
+            importo REAL NOT NULL,
+            stato TEXT NOT NULL DEFAULT 'DA_PAGARE',
+            direzione TEXT NOT NULL DEFAULT 'USCITA',
+            email_cliente TEXT,
+            creato_da TEXT,
+            descrizione TEXT,
+            data_emissione TEXT,
+            data_scadenza TEXT
+        )
+        """
+    )
+    _ensure_columns(
+        cursor,
+        "fatture",
+        (
             ("direzione", "TEXT NOT NULL DEFAULT 'USCITA'"),
             ("email_cliente", "TEXT"),
             ("creato_da", "TEXT"),
             ("descrizione", "TEXT"),
             ("data_emissione", "TEXT"),
             ("data_scadenza", "TEXT"),
-        ):
-            if col_name not in colonne_fat:
-                cursor.execute(f"ALTER TABLE fatture ADD COLUMN {col_name} {col_def}")
+        ),
+    )
 
-        # 7. Mini-SIEM / Security Audit Log
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS security_audit_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                modulo TEXT NOT NULL,
-                livello_rischio TEXT NOT NULL,
-                azione TEXT NOT NULL,
-                utente_o_mittente TEXT,
-                contesto TEXT,
-                dettaglio TEXT
-            )
-            """
+
+def ensure_ticket_table(conn: sqlite3.Connection) -> None:
+    """Create and migrate the unified `ticket` table."""
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ticket (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            codice_ticket TEXT UNIQUE NOT NULL,
+            email_cliente TEXT NOT NULL,
+            problema TEXT NOT NULL,
+            priorita TEXT NOT NULL DEFAULT 'MEDIA',
+            stato TEXT NOT NULL DEFAULT 'APERTO',
+            data_creazione TEXT NOT NULL,
+            data_aggiornamento TEXT
+        )
+        """
+    )
+    _ensure_columns(cursor, "ticket", (("data_aggiornamento", "TEXT"),))
+
+
+def _create_billing_and_ticket_tables(conn: sqlite3.Connection) -> None:
+    ensure_fatture_table(conn)
+    ensure_ticket_table(conn)
+
+
+def _create_security_tables(cursor: sqlite3.Cursor) -> None:
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS security_audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            modulo TEXT NOT NULL,
+            livello_rischio TEXT NOT NULL,
+            azione TEXT NOT NULL,
+            utente_o_mittente TEXT,
+            contesto TEXT,
+            dettaglio TEXT
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS policy_rules (
+            tool_name TEXT PRIMARY KEY,
+            allowed_roles_json TEXT NOT NULL,
+            allowed_agents_json TEXT NOT NULL,
+            allowed_departments_json TEXT,
+            base_autonomy TEXT NOT NULL DEFAULT 'SINGLE_APPROVAL',
+            max_auto_amount REAL,
+            updated_by TEXT,
+            updated_at TEXT
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS active_sessions (
+            jti TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            ip_address TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            revoked_by TEXT,
+            revoked_at TEXT
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS account_lockouts (
+            username TEXT PRIMARY KEY,
+            failed_attempts INTEGER NOT NULL DEFAULT 0,
+            locked_until TEXT,
+            last_ip TEXT,
+            updated_at TEXT
+        )
+        """
+    )
+
+
+def _create_memory_and_crm_tables(cursor: sqlite3.Cursor) -> None:
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS documenti_acl (
+            filename TEXT PRIMARY KEY,
+            reparti_autorizzati_json TEXT NOT NULL,
+            ruoli_autorizzati_json TEXT NOT NULL,
+            livello_riservatezza TEXT NOT NULL DEFAULT 'INTERNO',
+            caricato_da TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS clienti_crm (
+            email_cliente TEXT PRIMARY KEY,
+            ragione_sociale TEXT,
+            tier_cliente TEXT NOT NULL DEFAULT 'STANDARD',
+            note_storiche TEXT,
+            ultimo_contatto TEXT
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS chat_interna_messaggi (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            session_id TEXT NOT NULL DEFAULT 'default',
+            ruolo_msg TEXT NOT NULL,
+            contenuto TEXT NOT NULL,
+            agenti_coinvolti_json TEXT,
+            latency_ms INTEGER,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_collaborativi (
+            task_id TEXT PRIMARY KEY,
+            richiedente TEXT NOT NULL,
+            stato TEXT NOT NULL DEFAULT 'IN_CORSO',
+            obiettivo_globale TEXT DEFAULT '',
+            piano_json TEXT NOT NULL DEFAULT '[]',
+            contributi_json TEXT NOT NULL DEFAULT '{}',
+            delegation_chain_json TEXT NOT NULL DEFAULT '[]',
+            iterazioni INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+def _create_kb_tables(cursor: sqlite3.Cursor) -> None:
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kb_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome_file TEXT UNIQUE NOT NULL,
+            titolo TEXT NOT NULL,
+            classification TEXT NOT NULL DEFAULT 'INTERNO',
+            allowed_roles_json TEXT NOT NULL,
+            allowed_departments_json TEXT NOT NULL,
+            uploaded_by TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kb_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id INTEGER NOT NULL REFERENCES kb_documents(id) ON DELETE CASCADE,
+            chunk_index INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            embedding_json TEXT
+        )
+        """
+    )
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_kb_chunks_doc ON kb_chunks(document_id)")
+
+
+def _create_async_tables(cursor: sqlite3.Cursor) -> None:
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS background_jobs (
+            job_id TEXT PRIMARY KEY,
+            job_type TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            result_json TEXT,
+            error_msg TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            max_retries INTEGER NOT NULL DEFAULT 3,
+            next_run_at TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_bg_jobs_status ON background_jobs(status, next_run_at)")
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS idempotency_keys (
+            idem_key TEXT NOT NULL,
+            endpoint_signature TEXT NOT NULL,
+            status_code INTEGER NOT NULL,
+            response_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            PRIMARY KEY (idem_key, endpoint_signature)
+        )
+        """
+    )
+
+
+def _seed_database(cursor: sqlite3.Cursor) -> None:
+    """Populate default users and catalog solutions when the database is empty."""
+    cursor.execute("SELECT COUNT(*) FROM dipendenti")
+    if cursor.fetchone()[0] == 0:
+        dipendenti_iniziali = [
+            ("admin", hash_password("Supervisor2026!"), "Amministratore Sistema", "admin", "Direzione"),
+            ("mario.rossi", hash_password("Commerciale2026!"), "Mario Rossi", "operatore", "Commerciale"),
+            ("giulia.bianchi", hash_password("Supporto2026!"), "Giulia Bianchi", "operatore", "Assistenza Tecnica"),
+            ("elena.conti", hash_password("Contabilita2026!"), "Elena Conti", "manager", "Amministrazione"),
+            ("laura.verdi", hash_password("Segreteria2026!"), "Laura Verdi", "operatore", "Segreteria"),
+            ("sec.analyst", hash_password("Sicurezza2026!"), "Marco Neri (SOC)", "operatore", "Sicurezza"),
+            ("sec.manager", hash_password("SecManager2026!"), "Sara Esposito (CISO)", "manager", "Sicurezza"),
+        ]
+        cursor.executemany(
+            "INSERT INTO dipendenti (username, password_hash, nome_completo, ruolo, reparto) VALUES (?, ?, ?, ?, ?)",
+            dipendenti_iniziali,
+        )
+        cursor.executemany(
+            "INSERT OR IGNORE INTO dipendenti_ruoli (username, ruolo, reparto) VALUES (?, ?, ?)",
+            [(u, r, rep) for u, _, _, r, rep in dipendenti_iniziali],
         )
 
-        # 8. Policy Matrix dinamica
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS policy_rules (
-                tool_name TEXT PRIMARY KEY,
-                allowed_roles_json TEXT NOT NULL,
-                allowed_agents_json TEXT NOT NULL,
-                allowed_departments_json TEXT,
-                base_autonomy TEXT NOT NULL DEFAULT 'SINGLE_APPROVAL',
-                max_auto_amount REAL,
-                updated_by TEXT,
-                updated_at TEXT
-            )
-            """
-        )
-
-        # 9. Sessioni JWT attive & Revoca
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS active_sessions (
-                jti TEXT PRIMARY KEY,
-                username TEXT NOT NULL,
-                ip_address TEXT,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                revoked INTEGER NOT NULL DEFAULT 0,
-                revoked_by TEXT,
-                revoked_at TEXT
-            )
-            """
-        )
-
-        # 10. Account Lockout brute-force
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS account_lockouts (
-                username TEXT PRIMARY KEY,
-                failed_attempts INTEGER NOT NULL DEFAULT 0,
-                locked_until TEXT,
-                last_ip TEXT,
-                updated_at TEXT
-            )
-            """
-        )
-
-        # 11. ACL granulare per singolo documento RAG
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS documenti_acl
+    cursor.execute("SELECT COUNT(*) FROM soluzioni")
+    if cursor.fetchone()[0] == 0:
+        soluzioni_iniziali = [
             (
-                filename TEXT PRIMARY KEY,
-                reparti_autorizzati_json TEXT NOT NULL,
-                ruoli_autorizzati_json TEXT NOT NULL,
-                livello_riservatezza TEXT NOT NULL DEFAULT 'INTERNO',
-                caricato_da TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-
-        # 12. Profilo CRM unificato per cliente
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS clienti_crm
+                "Licenze Enterprise Suite",
+                "Accesso completo alla piattaforma aziendale con attivazione immediata, fatturazione automatica e invio Product Key via PDF.",
+                "Preventivi su misura",
+                "🚀",
+                "Vorrei un preventivo per l'acquisto di 3 licenze Enterprise Suite.",
+            ),
             (
-                email_cliente TEXT PRIMARY KEY,
-                ragione_sociale TEXT,
-                tier_cliente TEXT NOT NULL DEFAULT 'STANDARD',
-                note_storiche TEXT,
-                ultimo_contatto TEXT
-            )
-            """
-        )
-
-        # 13. Memoria conversazionale persistente (Chat Interna & Checkpoint sessioni)
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS chat_interna_messaggi
+                "Assistenza Tecnica RAG",
+                "Risoluzione rapida di errori, configurazioni e procedure consultando direttamente i manuali tecnici ufficiali.",
+                "Inclusa nel piano",
+                "🛠️",
+                "Ho un problema tecnico durante la configurazione del software, potete aiutarmi?",
+            ),
             (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL,
-                session_id TEXT NOT NULL DEFAULT 'default',
-                ruolo_msg TEXT NOT NULL,
-                contenuto TEXT NOT NULL,
-                agenti_coinvolti_json TEXT,
-                latency_ms INTEGER,
-                created_at TEXT NOT NULL
-            )
-            """
+                "Demo & Consulenza Live",
+                "Prenota una call con i nostri specialisti direttamente su Google Calendar con invito Meet automatico.",
+                "Prima call gratuita",
+                "📅",
+                "Vorrei fissare una riunione dimostrativa giovedì prossimo alle 15:00.",
+            ),
+        ]
+        cursor.executemany(
+            "INSERT INTO soluzioni (titolo, descrizione, prezzo, icona, prompt_precompilato) VALUES (?, ?, ?, ?, ?)",
+            soluzioni_iniziali,
         )
 
-        # 14. Memoria conversazionale persistente Chat Portale Clienti
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS portal_chat_messaggi
-            (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                email_cliente TEXT NOT NULL,
-                session_id TEXT NOT NULL DEFAULT 'default',
-                ruolo_msg TEXT NOT NULL,
-                contenuto TEXT NOT NULL,
-                allegato_nome TEXT,
-                azione_proposta_json TEXT,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
 
-        # 15. Stato persistente dei task collaborativi multi-agente (Blackboard)
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS task_collaborativi
-            (
-                task_id TEXT PRIMARY KEY,
-                richiedente TEXT NOT NULL,
-                stato TEXT NOT NULL DEFAULT 'IN_CORSO',
-                obiettivo_globale TEXT DEFAULT '',
-                piano_json TEXT NOT NULL DEFAULT '[]',
-                contributi_json TEXT NOT NULL DEFAULT '{}',
-                delegation_chain_json TEXT NOT NULL DEFAULT '[]',
-                iterazioni INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
+def _migrate_legacy_fatture_db(conn: sqlite3.Connection) -> None:
+    """One-time migration from legacy standalone `fatture.db` into the default production database."""
+    try:
+        current_db = Path(db_conn.DB_PATH).resolve()
+        default_db = Path(DEFAULT_DB_PATH).resolve()
+    except Exception:
+        return
 
-        # 16. Telemetria LLM Router & Load Balancing
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS llm_telemetry_log
-            (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                caller TEXT NOT NULL,
-                username TEXT,
-                complexity TEXT NOT NULL,
-                provider TEXT NOT NULL,
-                model TEXT NOT NULL,
-                endpoint TEXT,
-                latency_ms INTEGER NOT NULL DEFAULT 0,
-                fallback_used INTEGER NOT NULL DEFAULT 0,
-                success INTEGER NOT NULL DEFAULT 1,
-                error_detail TEXT
-            )
-            """
-        )
+    if current_db != default_db:
+        return
 
-        # 17. Log esecuzioni Tool & Decisioni PEP/HITL
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS tool_executions_log
-            (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                username TEXT NOT NULL,
-                role TEXT,
-                department TEXT,
-                agent_name TEXT NOT NULL,
-                tool_name TEXT NOT NULL,
-                action_type TEXT NOT NULL,
-                autonomy_level TEXT NOT NULL,
-                risk_score TEXT NOT NULL,
-                approved INTEGER NOT NULL DEFAULT 0,
-                outcome TEXT NOT NULL,
-                detail TEXT
-            )
-            """
-        )
+    legacy_path = Path(BASE_DIR) / "fatture.db"
+    if not legacy_path.is_file():
+        return
 
-        # 18. Log sincronizzazioni Config-as-Code (Catalogo, Policy, Utenti)
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS config_sync_log
-            (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                source_file TEXT NOT NULL,
-                applied_by TEXT NOT NULL,
-                summary_json TEXT NOT NULL
-            )
-            """
-        )
+    if conn.execute("SELECT COUNT(*) FROM fatture").fetchone()[0] > 0:
+        return
 
-        # Seed Dipendenti (solo se la tabella è vuota)
-        cursor.execute("SELECT COUNT(*) FROM dipendenti")
-        if cursor.fetchone()[0] == 0:
-            dipendenti_iniziali = [
-                ("admin", hash_password("Supervisor2026!"), "Amministratore Sistema", "admin", "Direzione"),
-                ("mario.rossi", hash_password("Commerciale2026!"), "Mario Rossi", "operatore", "Commerciale"),
-                ("giulia.bianchi", hash_password("Supporto2026!"), "Giulia Bianchi", "operatore", "Assistenza Tecnica"),
-                ("elena.conti", hash_password("Contabilita2026!"), "Elena Conti", "manager", "Amministrazione"),
-                ("laura.verdi", hash_password("Segreteria2026!"), "Laura Verdi", "operatore", "Segreteria"),
-                ("sec.analyst", hash_password("Sicurezza2026!"), "Marco Neri (SOC)", "operatore", "Sicurezza"),
-                ("sec.manager", hash_password("SecManager2026!"), "Sara Esposito (CISO)", "manager", "Sicurezza"),
-            ]
-            cursor.executemany(
-                "INSERT INTO dipendenti (username, password_hash, nome_completo, ruolo, reparto) VALUES (?, ?, ?, ?, ?)",
-                dipendenti_iniziali,
-            )
-            cursor.executemany(
-                "INSERT OR IGNORE INTO dipendenti_ruoli (username, ruolo, reparto) VALUES (?, ?, ?)",
-                [(u, r, rep) for u, _, _, r, rep in dipendenti_iniziali],
-            )
+    try:
+        with sqlite3.connect(str(legacy_path), timeout=5.0) as legacy_conn:
+            legacy_conn.row_factory = sqlite3.Row
+            cols = {r[1] for r in legacy_conn.execute("PRAGMA table_info(fatture)").fetchall()}
+            if not cols:
+                return
+            rows = legacy_conn.execute("SELECT * FROM fatture").fetchall()
+            for r in rows:
+                data = dict(r)
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO fatture
+                        (numero_fattura, importo, stato, direzione, email_cliente,
+                         creato_da, descrizione, data_emissione, data_scadenza)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        data.get("numero_fattura"),
+                        data.get("importo"),
+                        data.get("stato") or "DA_PAGARE",
+                        data.get("direzione") or "USCITA",
+                        data.get("email_cliente"),
+                        data.get("creato_da"),
+                        data.get("descrizione"),
+                        data.get("data_emissione"),
+                        data.get("data_scadenza"),
+                    ),
+                )
+        if rows:
+            logger.info("Migrated %d invoice rows from legacy fatture.db into supervisorhq.db.", len(rows))
+    except Exception as exc:
+        logger.warning("Skipping legacy fatture.db migration: %s", exc)
 
-        # Seed Soluzioni (solo se la tabella è vuota)
-        cursor.execute("SELECT COUNT(*) FROM soluzioni")
-        if cursor.fetchone()[0] == 0:
-            soluzioni_iniziali = [
-                (
-                    "Licenze Enterprise Suite",
-                    "Accesso completo alla piattaforma aziendale con attivazione immediata, fatturazione automatica e invio Product Key via PDF.",
-                    "Preventivi su misura",
-                    "🚀",
-                    "Vorrei un preventivo per l'acquisto di 3 licenze Enterprise Suite.",
-                ),
-                (
-                    "Assistenza Tecnica RAG",
-                    "Risoluzione rapida di errori, configurazioni e procedure consultando direttamente i manuali tecnici ufficiali.",
-                    "Inclusa nel piano",
-                    "🛠️",
-                    "Ho un problema tecnico durante la configurazione del software, potete aiutarmi?",
-                ),
-                (
-                    "Demo & Consulenza Live",
-                    "Prenota una call con i nostri specialisti direttamente su Google Calendar con invito Meet automatico.",
-                    "Prima call gratuita",
-                    "📅",
-                    "Vorrei fissare una riunione dimostrativa giovedì prossimo alle 15:00.",
-                ),
-            ]
-            cursor.executemany(
-                "INSERT INTO soluzioni (titolo, descrizione, prezzo, icona, prompt_precompilato) VALUES (?, ?, ?, ?, ?)",
-                soluzioni_iniziali,
-            )
 
-        # Allineamento opzionale colonna data_aggiornamento su ticket (eseguito ad ogni avvio)
-        colonne_tk = {row[1] for row in cursor.execute("PRAGMA table_info(ticket)").fetchall()}
-        if colonne_tk and "data_aggiornamento" not in colonne_tk:
-            cursor.execute("ALTER TABLE ticket ADD COLUMN data_aggiornamento TEXT")
-
+def inizializza_database() -> None:
+    """Create all application SQLite tables, migrate legacy invoices if needed, and seed initial records."""
+    with db_conn.get_connection() as conn:
+        cursor = conn.cursor()
+        _create_users_tables(cursor)
+        _create_catalog_and_email_tables(cursor)
+        _create_minutes_tables(cursor)
+        _create_billing_and_ticket_tables(conn)
+        _create_security_tables(cursor)
+        _create_memory_and_crm_tables(cursor)
+        _create_kb_tables(cursor)
+        _create_async_tables(cursor)
+        _seed_database(cursor)
+        _migrate_legacy_fatture_db(conn)
         conn.commit()

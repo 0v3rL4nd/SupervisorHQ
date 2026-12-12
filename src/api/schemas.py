@@ -1,7 +1,11 @@
+"""Centralized Pydantic request and response schemas for all FastAPI routers."""
+
+from __future__ import annotations
+
 from pydantic import BaseModel, EmailStr
 
 
-# --- AUTH, UTENTI & POLICY MATRIX ---
+# --- AUTH, USERS & POLICY MATRIX ---
 class LoginRequest(BaseModel):
     username: str
     password: str
@@ -10,12 +14,14 @@ class LoginRequest(BaseModel):
 class AggiornaAssegnazioniRequest(BaseModel):
     assegnazioni: list[dict[str, str]]
 
+
 class CreaDipendenteRequest(BaseModel):
     username: str
     password: str
     nome_completo: str
     ruolo: str = "operatore"
     reparto: str = "Generale"
+
 
 class AggiornaPolicyRuleRequest(BaseModel):
     allowed_roles: list[str]
@@ -25,7 +31,7 @@ class AggiornaPolicyRuleRequest(BaseModel):
     max_auto_amount: float | None = None
 
 
-# --- PORTALE CLIENTI ---
+# --- CUSTOMER PORTAL ---
 class RichiestaPratica(BaseModel):
     mittente: EmailStr
     testo_email: str
@@ -37,7 +43,7 @@ class RispostaPratica(BaseModel):
     risposta_inviata: str
 
 
-# --- CATALOGO & FATTURE ---
+# --- CATALOG & BILLING ---
 class SoluzioneRequest(BaseModel):
     titolo: str
     descrizione: str
@@ -48,6 +54,9 @@ class SoluzioneRequest(BaseModel):
 
 class NuovaFatturaRequest(BaseModel):
     importo: float
+    direzione: str = "USCITA"
+    email_cliente: str | None = None
+    descrizione: str | None = None
 
 
 class PagamentoRequest(BaseModel):
@@ -58,9 +67,11 @@ class PagamentoRequest(BaseModel):
 class AggiornaFatturaRequest(BaseModel):
     importo: float | None = None
     stato: str | None = None
+    direzione: str | None = None
+    email_cliente: str | None = None
 
 
-# --- TICKET ASSISTENZA ---
+# --- SUPPORT TICKETS ---
 class AggiornaStatoTicketRequest(BaseModel):
     stato: str
 
@@ -89,7 +100,7 @@ class CommittaRisoluzioneTicketRequest(BaseModel):
     invia_email_cliente: bool = True
 
 
-# --- INBOX & CHAT INTERNA ---
+# --- INBOX, INTERNAL CHAT & CRM ---
 class ApprovaEmailInboxRequest(BaseModel):
     mittente: str
     oggetto: str = ""
@@ -108,7 +119,19 @@ class ChatInternaRequest(BaseModel):
     domanda: str
 
 
-# --- VERBALI & AZIONI HITL ---
+class RichiestaCollaborativa(BaseModel):
+    domanda: str
+    session_id: str = "default"
+
+
+class AggiornaCrmRequest(BaseModel):
+    email_cliente: str
+    ragione_sociale: str | None = None
+    tier_cliente: str = "STANDARD"
+    nota_aggiuntiva: str | None = None
+
+
+# --- MEETING MINUTES & HITL ACTIONS ---
 class VerbaleTestoRequest(BaseModel):
     testo: str
 

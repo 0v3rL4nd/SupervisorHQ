@@ -5,25 +5,12 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from src.agents.common import POLICY_ENGINE, resolve_user_by_username
 from src.core.auth import CurrentUser
-from src.core.database import ottieni_dipendente, registra_evento_sicurezza
+from src.core.db import registra_evento_sicurezza
 from src.core.llm_router import genera_risposta_llm
-from src.core.policy_engine import PolicyEngine
 from src.core.policy_pep import PolicyDeniedError, enforce_policy
-from src.core.security_guard import analizza_sicurezza_testo, ispeziona_output_dlp
-
-_POLICY_ENGINE_TICKET_RES = PolicyEngine()
-
-
-def _normalizza_ruolo_ticket(ruolo: Optional[str]) -> Literal["admin", "manager", "operatore"]:
-    """Normalizza ruoli come 'ROLE_ADMIN', 'ADMIN' o 'OPERATORE' sui valori letterali di CurrentUser."""
-    raw = (ruolo or "").strip()
-    if raw.upper().startswith("ROLE_"):
-        raw = raw[5:]
-    val = raw.strip().lower()
-    if val in {"admin", "manager", "operatore"}:
-        return val  # type: ignore[return-value]
-    return "operatore"
+from src.core.security import analizza_sicurezza_testo, ispeziona_output_dlp
 
 
 class BozzaRisoluzioneTicket(BaseModel):
@@ -37,13 +24,11 @@ class BozzaRisoluzioneTicket(BaseModel):
 
 
 def _costruisci_utente_ticket(username: Optional[str]) -> CurrentUser:
-    nome = (username or "operatore_supporto").strip()
-    dip = ottieni_dipendente(nome) or {}
-    return CurrentUser(
-        username=dip.get("username") or nome,
-        ruolo=_normalizza_ruolo_ticket(dip.get("ruolo")),
-        reparto=dip.get("reparto") or "Assistenza Tecnica",
-        jti=f"ticket-res:{nome}",
+    return resolve_user_by_username(
+        username,
+        default_department="Assistenza Tecnica",
+        jti_prefix="ticket-res",
+        default_username="operatore_supporto",
     )
 
 
@@ -67,7 +52,7 @@ def genera_bozza_risoluzione_ticket(
 
     try:
         enforce_policy(
-            engine=_POLICY_ENGINE_TICKET_RES,
+            engine=POLICY_ENGINE,
             user=user,
             agent_name="ticket_resolution_agent",
             tool_name="ticket_update",
@@ -148,7 +133,7 @@ def rigenera_bozza_risoluzione_ticket(
     cliente_email = str(ticket.get("email_cliente") or user.username)
 
     enforce_policy(
-        engine=_POLICY_ENGINE_TICKET_RES,
+        engine=POLICY_ENGINE,
         user=user,
         agent_name="ticket_resolution_agent",
         tool_name="ticket_update",

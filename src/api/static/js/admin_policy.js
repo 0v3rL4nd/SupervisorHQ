@@ -2,20 +2,22 @@ import {
     aggiornaPolicyRule,
     fetchPolicyMatrix,
     resetPolicyMatrix,
-} from "./api.js";
-import { haTool } from "./capabilities_ui.js";
+} from './api.js';
+import { renderMessage } from './dom.js';
+import { haTool } from './session.js';
+import { handleAdminError } from './admin_state.js';
 
 let memoriaPolicy = [];
 
 const AUTONOMY_LEVELS = [
-    "AUTO_EXECUTE",
-    "SINGLE_APPROVAL",
-    "DUAL_APPROVAL",
-    "DENY",
+    'AUTO_EXECUTE',
+    'SINGLE_APPROVAL',
+    'DUAL_APPROVAL',
+    'DENY',
 ];
 
 export async function caricaPolicyMatrix() {
-    const container = document.getElementById("policy-matrix-container");
+    const container = document.getElementById('policy-matrix-container');
     if (!container) return;
 
     try {
@@ -23,16 +25,17 @@ export async function caricaPolicyMatrix() {
         memoriaPolicy = res.dati || [];
         renderPolicyMatrix();
     } catch (err) {
-        container.innerHTML = `<p class="text-err">Errore caricamento Policy Matrix: ${err.message}</p>`;
+        if (handleAdminError(err)) return;
+        renderMessage(container, `Errore caricamento Policy Matrix: ${err.message}`, 'text-err');
     }
 }
 
 export function renderPolicyMatrix() {
-    const container = document.getElementById("policy-matrix-container");
+    const container = document.getElementById('policy-matrix-container');
     if (!container) return;
 
-    const q = (document.getElementById("filtro_policy")?.value || "").trim().toLowerCase();
-    const canEdit = haTool("modifica_policy_matrix");
+    const q = (document.getElementById('filtro_policy')?.value || '').trim().toLowerCase();
+    const canEdit = haTool('modifica_policy_matrix');
 
     const filtrate = memoriaPolicy.filter(
         (r) =>
@@ -42,7 +45,7 @@ export function renderPolicyMatrix() {
     );
 
     if (!filtrate.length) {
-        container.innerHTML = '<p class="table-empty">Nessuna regola trovata.</p>';
+        renderMessage(container, 'Nessuna regola trovata.');
         return;
     }
 

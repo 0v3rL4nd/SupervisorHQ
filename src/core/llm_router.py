@@ -10,7 +10,7 @@ from typing import Any, Literal, Optional
 
 import ollama
 
-from src.core.database import registra_evento_sicurezza
+from src.core.db import registra_evento_sicurezza
 
 TaskComplexity = Literal["low", "medium", "high"]
 

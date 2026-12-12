@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from src.api.server import app
 from src.core.auth import CurrentUser, RoleAssignment
-from src.core.database import (
+from src.core.db import (
     aggiorna_profilo_crm,
     inizializza_database,
     lista_eventi_sicurezza,
@@ -27,7 +27,7 @@ def isolated_env(tmp_path, monkeypatch):
     docs_dir.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setenv("SUPERVISOR_DB_PATH", str(db_file))
-    import src.api.routers.minutes_docs as docs_router
+    import src.api.routers.documents as docs_router
     import src.core.db.connection as conn_mod
 
     monkeypatch.setattr(conn_mod, "DB_PATH", str(db_file))

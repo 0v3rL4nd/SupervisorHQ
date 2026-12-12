@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, ValidationError
 
+from src.agents.common import (
+    POLICY_ENGINE,
+    call_structured_llm,
+    format_policy_error,
+    resolve_state_user,
+)
 from src.core.auth import CurrentUser
-from src.core.database import ottieni_dipendente, registra_evento_sicurezza
-from src.core.llm_router import genera_risposta_llm
-from src.core.policy_engine import PolicyEngine
+from src.core.db import registra_evento_sicurezza
 from src.core.policy_pep import ApprovalRequiredError, PolicyDeniedError, execute_with_policy
-from src.core.security_guard import ispeziona_output_dlp
+from src.core.security import ispeziona_output_dlp
 from src.core.state import PraticaUfficioState
 from src.tools.sales_tools import (
     calcola_preventivo,
@@ -18,7 +23,7 @@ from src.tools.sales_tools import (
     ottieni_catalogo_soluzioni,
 )
 
-_POLICY_ENGINE_COMMERCIALE = PolicyEngine()
+logger = logging.getLogger(__name__)
 
 
 class AzioneCommerciale(BaseModel):
@@ -27,50 +32,92 @@ class AzioneCommerciale(BaseModel):
     )
     soluzione_richiesta: Optional[str] = Field(
         default=None,
-        description="Titolo esatto della soluzione dal catalogo aziendale, se identificabile."
+        description="Titolo esatto della soluzione dal catalogo aziendale, se identificabile.",
     )
     quantita: int = Field(
         default=1,
-        description="Numero di licenze o unità richieste (default 1)."
+        description="Numero di licenze o unità richieste (default 1).",
     )
     nota_chiarimento: Optional[str] = Field(
         default=None,
-        description="Se azione='CHIARIMENTO', spiega cosa manca per formulare il preventivo."
+        description="Se azione='CHIARIMENTO', spiega cosa manca per formulare il preventivo.",
     )
 
 
-def _risolvi_utente_commerciale(state: PraticaUfficioState) -> CurrentUser:
-    utente_stato = state.get("utente_corrente")
-    if isinstance(utente_stato, CurrentUser):
-        return utente_stato
+def _dispatch_sales_action(
+    cmd: AzioneCommerciale,
+    *,
+    catalogo: list[dict],
+    catalogo_txt: str,
+    user: CurrentUser,
+    approved: bool,
+    dual_approved: bool,
+) -> str:
+    """Execute the validated commercial action through Policy PEP."""
+    if cmd.azione == "CATALOGO":
+        return f"CATALOGO DISPONIBILE:\n{catalogo_txt}\n(Sconti automatici: 10% da 5+ licenze, 15% da 10+ licenze. Prezzi IVA 22% esclusa.)"
 
-    candidato = (
-        state.get("operatore_username")
-        or state.get("assegnatario_username")
-        or ""
-    ).strip()
-    if candidato:
-        dip = ottieni_dipendente(candidato)
-        if dip:
-            return CurrentUser(
-                username=dip["username"],
-                ruolo=dip.get("ruolo") or "operatore",
-                reparto=dip.get("reparto") or "Commerciale",
-                jti=f"sales-agent:{dip['username']}",
-            )
+    if cmd.azione == "CHIARIMENTO" or not cmd.soluzione_richiesta:
+        return (
+            f"CHIARIMENTO NECESSARIO: {cmd.nota_chiarimento or 'Specificare la soluzione desiderata.'}\n"
+            f"Soluzioni disponibili: {', '.join(s['titolo'] for s in catalogo)}."
+        )
 
-    return CurrentUser(
-        username=candidato or state.get("mittente") or "sistema_pratiche",
-        ruolo="operatore",
-        reparto="Commerciale",
-        jti="sales-agent:default",
-    )
+    if cmd.azione in ("PREVENTIVO", "ORDINE"):
+        calc = execute_with_policy(
+            engine=POLICY_ENGINE,
+            user=user,
+            agent_name="Commerciale",
+            tool_name="docs_read",
+            action_type="read",
+            tool_fn=lambda soluzione, quantita: calcola_preventivo(soluzione, quantita),
+            params={"soluzione": cmd.soluzione_richiesta, "quantita": cmd.quantita},
+            approved=True,
+            log_fn=registra_evento_sicurezza,
+            dlp_fn=ispeziona_output_dlp,
+        )
+        if not calc["trovata"]:
+            return f"PRODOTTO NON TROVATO: {calc['errore']} Soluzioni disponibili: {', '.join(s['titolo'] for s in catalogo)}."
+        if calc.get("su_misura"):
+            return f"QUOTAZIONE SU MISURA: {calc['messaggio']}"
+
+        riepilogo = (
+            f"Soluzione: {calc['soluzione']}\n"
+            f"Quantità: {calc['quantita']} x € {calc['prezzo_unitario']:.2f}\n"
+            f"Sconto volume ({calc['sconto_perc']}%): -€ {calc['importo_sconto']:.2f}\n"
+            f"Imponibile: € {calc['imponibile']:.2f}\n"
+            f"IVA (22%): € {calc['iva']:.2f}\n"
+            f"TOTALE: € {calc['totale']:.2f}"
+        )
+        if cmd.azione == "PREVENTIVO":
+            return f"PREVENTIVO CALCOLATO:\n{riepilogo}\nChiedere al cliente se desidera confermare l'ordine."
+
+        codici = execute_with_policy(
+            engine=POLICY_ENGINE,
+            user=user,
+            agent_name="Commerciale",
+            tool_name="docs_write",
+            action_type="create",
+            tool_fn=lambda quantita: genera_codici_licenza(quantita),
+            params={"quantita": calc["quantita"]},
+            approved=approved,
+            dual_approved=dual_approved,
+            log_fn=registra_evento_sicurezza,
+            dlp_fn=ispeziona_output_dlp,
+        )
+        return (
+            f"ORDINE CONFERMATO:\n{riepilogo}\n"
+            f"Codici di attivazione generati: {', '.join(codici)}\n"
+            "Informare il cliente che la pratica è stata presa in carico per l'emissione della fattura."
+        )
+
+    return "Richiesta commerciale non gestita."
 
 
 def nodo_commerciale(state: PraticaUfficioState) -> dict:
-    """Reparto Commerciale: gestisce catalogo, preventivi (con sconti/IVA) e conferma ordini."""
+    """Sales department node: handles catalog lookups, quotes with discounts/VAT, and order fulfillment."""
     mittente = state.get("mittente", "Sconosciuto")
-    print(f"\n💼 [REPARTO COMMERCIALE] Elaborazione richiesta per {mittente}...")
+    logger.info("Sales node processing request for %s", mittente)
 
     catalogo = ottieni_catalogo_soluzioni()
     catalogo_txt = "\n".join(
@@ -79,7 +126,6 @@ def nodo_commerciale(state: PraticaUfficioState) -> dict:
     ) or "Nessuna soluzione attualmente a catalogo."
 
     schema = AzioneCommerciale.model_json_schema()
-
     prompt = (
         "Sei l'addetto all'Ufficio Commerciale di SupervisorHQ.\n\n"
         f"CATALOGO SOLUZIONI ATTUALE:\n{catalogo_txt}\n\n"
@@ -95,100 +141,39 @@ def nodo_commerciale(state: PraticaUfficioState) -> dict:
         f"{json.dumps(schema, indent=2)}"
     )
 
-    risp = genera_risposta_llm(
-        prompt=prompt,
-        complexity="medium",
-        json_mode=True,
-        caller="agente_commerciale",
-        username=mittente,
-    )
-
     try:
-        cmd = AzioneCommerciale.model_validate_json(risp.content)
-    except ValidationError as e:
-        print(f"   -> [⚠️ ERRORE PYDANTIC COMMERCIALE] {e}")
+        cmd = call_structured_llm(
+            prompt=prompt,
+            schema_cls=AzioneCommerciale,
+            complexity="medium",
+            caller="agente_commerciale",
+            username=mittente,
+        )
+    except ValidationError as exc:
+        logger.warning("Sales Pydantic validation error: %s", exc)
         return {
             "esito_reparto": "Richiesta commerciale non chiara. Chiedere al cliente quale soluzione del catalogo desidera.",
             "status_pratica": "IN_LAVORAZIONE",
         }
 
-    user = _risolvi_utente_commerciale(state)
+    user = resolve_state_user(state, default_department="Commerciale", jti_prefix="sales-agent")
     approved = bool(state.get("hitl_approved", False))
-    print(f"   -> Azione: {cmd.azione} | Soluzione: {cmd.soluzione_richiesta} | Quantità: {cmd.quantita}")
+    dual_approved = bool(state.get("dual_approved", False))
+    logger.info("Sales action=%s solution=%s qty=%s", cmd.azione, cmd.soluzione_richiesta, cmd.quantita)
 
     try:
-        if cmd.azione == "CATALOGO":
-            esito = f"CATALOGO DISPONIBILE:\n{catalogo_txt}\n(Sconti automatici: 10% da 5+ licenze, 15% da 10+ licenze. Prezzi IVA 22% esclusa.)"
-
-        elif cmd.azione == "CHIARIMENTO" or not cmd.soluzione_richiesta:
-            esito = (
-                f"CHIARIMENTO NECESSARIO: {cmd.nota_chiarimento or 'Specificare la soluzione desiderata.'}\n"
-                f"Soluzioni disponibili: {', '.join(s['titolo'] for s in catalogo)}."
-            )
-
-        elif cmd.azione in ("PREVENTIVO", "ORDINE"):
-            calc = execute_with_policy(
-                engine=_POLICY_ENGINE_COMMERCIALE,
-                user=user,
-                agent_name="Commerciale",
-                tool_name="docs_read",
-                action_type="read",
-                tool_fn=lambda soluzione, quantita: calcola_preventivo(soluzione, quantita),
-                params={"soluzione": cmd.soluzione_richiesta, "quantita": cmd.quantita},
-                approved=True,
-                log_fn=registra_evento_sicurezza,
-                dlp_fn=ispeziona_output_dlp,
-            )
-
-            if not calc["trovata"]:
-                esito = f"PRODOTTO NON TROVATO: {calc['errore']} Soluzioni disponibili: {', '.join(s['titolo'] for s in catalogo)}."
-            elif calc.get("su_misura"):
-                esito = f"QUOTAZIONE SU MISURA: {calc['messaggio']}"
-            else:
-                riepilogo = (
-                    f"Soluzione: {calc['soluzione']}\n"
-                    f"Quantità: {calc['quantita']} x € {calc['prezzo_unitario']:.2f}\n"
-                    f"Sconto volume ({calc['sconto_perc']}%): -€ {calc['importo_sconto']:.2f}\n"
-                    f"Imponibile: € {calc['imponibile']:.2f}\n"
-                    f"IVA (22%): € {calc['iva']:.2f}\n"
-                    f"TOTALE: € {calc['totale']:.2f}"
-                )
-                if cmd.azione == "PREVENTIVO":
-                    esito = f"PREVENTIVO CALCOLATO:\n{riepilogo}\nChiedere al cliente se desidera confermare l'ordine."
-                else:
-                    codici = execute_with_policy(
-                        engine=_POLICY_ENGINE_COMMERCIALE,
-                        user=user,
-                        agent_name="Commerciale",
-                        tool_name="docs_write",
-                        action_type="create",
-                        tool_fn=lambda quantita: genera_codici_licenza(quantita),
-                        params={"quantita": calc["quantita"]},
-                        approved=approved,
-                        log_fn=registra_evento_sicurezza,
-                        dlp_fn=ispeziona_output_dlp,
-                    )
-                    esito = (
-                        f"ORDINE CONFERMATO:\n{riepilogo}\n"
-                        f"Codici di attivazione generati: {', '.join(codici)}\n"
-                        "Informare il cliente che la pratica è stata presa in carico per l'emissione della fattura."
-                    )
-        else:
-            esito = "Richiesta commerciale non gestita."
-
-    except ApprovalRequiredError as exc:
-        esito = (
-            f"HITL_RICHIESTA [{exc.decision.autonomy_level.value} | Rischio {exc.decision.risk_score}]: "
-            f"{exc.decision.reason}"
+        esito = _dispatch_sales_action(
+            cmd,
+            catalogo=catalogo,
+            catalogo_txt=catalogo_txt,
+            user=user,
+            approved=approved,
+            dual_approved=dual_approved,
         )
-    except PolicyDeniedError as exc:
-        esito = (
-            f"POLICY_NEGATA [{exc.decision.matched_rule} | Rischio {exc.decision.risk_score}]: "
-            f"{exc.decision.reason}"
-        )
+    except (ApprovalRequiredError, PolicyDeniedError) as exc:
+        esito = format_policy_error(exc)
 
     esito_sicuro = ispeziona_output_dlp(esito, destinatario=mittente)["testo_redatto"]
-    print(f"   -> Esito Commerciale: {esito_sicuro}")
     return {
         "esito_reparto": esito_sicuro,
         "status_pratica": "IN_LAVORAZIONE",

@@ -1,3 +1,5 @@
+"""Persistent SQLite background job queue with retry, exponential backoff, and graceful shutdown."""
+
 from __future__ import annotations
 
 import json
@@ -8,16 +10,18 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, Callable, Optional
 
-from src.core.db.connection import TZ_ROME, get_connection
+from src.core.config import TZ_ROME
+from src.core.db import connection as db_conn
 
 _JOB_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {}
-_WORKER_STARTED = False
+_WORKER_THREAD: threading.Thread | None = None
 _WORKER_LOCK = threading.Lock()
 _WAKE_EVENT = threading.Event()
+_STOP_EVENT = threading.Event()
 
 
-def init_async_and_idempotency_tables(conn: sqlite3.Connection) -> None:
-    """Crea le tabelle SQLite per la coda job asincroni e il registro Idempotency-Key."""
+def init_jobs_table(conn: sqlite3.Connection) -> None:
+    """Ensure the `background_jobs` table and its status index exist."""
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS background_jobs (
@@ -38,87 +42,17 @@ def init_async_and_idempotency_tables(conn: sqlite3.Connection) -> None:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_bg_jobs_status ON background_jobs(status, next_run_at)")
 
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS idempotency_keys (
-            idem_key TEXT NOT NULL,
-            endpoint_signature TEXT NOT NULL,
-            status_code INTEGER NOT NULL,
-            response_json TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            expires_at TEXT NOT NULL,
-            PRIMARY KEY (idem_key, endpoint_signature)
-        )
-        """
-    )
+
+def _deserialize_job_row(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    item["payload"] = json.loads(item.pop("payload_json") or "{}")
+    item["result"] = json.loads(item["result_json"]) if item.get("result_json") else None
+    item.pop("result_json", None)
+    return item
 
 
-# ==============================================================================
-# IDEMPOTENCY STORE (HTTP HEADER `Idempotency-Key`)
-# ==============================================================================
-def leggi_risposta_idempotente(idem_key: str, endpoint_signature: str) -> Optional[tuple[int, dict[str, Any]]]:
-    """Restituisce (status_code, body_dict) se la chiave è già stata elaborata e non è scaduta."""
-    key_clean = (idem_key or "").strip()
-    if not key_clean:
-        return None
-
-    now_iso = datetime.now(TZ_ROME).isoformat(timespec="seconds")
-    with get_connection() as conn:
-        init_async_and_idempotency_tables(conn)
-        conn.execute("DELETE FROM idempotency_keys WHERE expires_at <= ?", (now_iso,))
-        row = conn.execute(
-            """
-            SELECT status_code, response_json
-            FROM idempotency_keys
-            WHERE idem_key = ? AND endpoint_signature = ?
-            """,
-            (key_clean, endpoint_signature),
-        ).fetchone()
-        conn.commit()
-        if not row:
-            return None
-        return int(row["status_code"]), json.loads(row["response_json"] or "{}")
-
-
-def salva_risposta_idempotente(
-    idem_key: str,
-    endpoint_signature: str,
-    status_code: int,
-    response_body: dict[str, Any],
-    ttl_ore: int = 24,
-) -> None:
-    """Salva l'esito di una richiesta POST/PUT per replay deterministico."""
-    key_clean = (idem_key or "").strip()
-    if not key_clean:
-        return
-
-    now = datetime.now(TZ_ROME)
-    now_iso = now.isoformat(timespec="seconds")
-    exp_iso = (now + timedelta(hours=ttl_ore)).isoformat(timespec="seconds")
-    with get_connection() as conn:
-        init_async_and_idempotency_tables(conn)
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO idempotency_keys
-                (idem_key, endpoint_signature, status_code, response_json, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                key_clean,
-                endpoint_signature,
-                int(status_code),
-                json.dumps(response_body, ensure_ascii=False, default=str),
-                now_iso,
-                exp_iso,
-            ),
-        )
-        conn.commit()
-
-
-# ==============================================================================
-# CODA ASINCRONA PERSISTENTE CON RETRY & EXPONENTIAL BACKOFF
-# ==============================================================================
 def registra_job_handler(job_type: str, handler_fn: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+    """Register a synchronous handler callable for a background job type."""
     _JOB_HANDLERS[job_type.strip().upper()] = handler_fn
 
 
@@ -128,14 +62,14 @@ def accoda_job(
     created_by: str = "sistema",
     max_retries: int = 3,
 ) -> dict[str, Any]:
-    """Inserisce un nuovo job asincrono su SQLite e sveglia il worker."""
+    """Enqueue a persistent background job in SQLite and wake the worker thread."""
     avvia_worker_job()
     jtype = job_type.strip().upper()
     job_id = f"JOB-{uuid.uuid4().hex[:10].upper()}"
     now_iso = datetime.now(TZ_ROME).isoformat(timespec="seconds")
 
-    with get_connection() as conn:
-        init_async_and_idempotency_tables(conn)
+    with db_conn.get_connection() as conn:
+        init_jobs_table(conn)
         conn.execute(
             """
             INSERT INTO background_jobs
@@ -166,42 +100,33 @@ def accoda_job(
 
 
 def ottieni_job(job_id: str) -> Optional[dict[str, Any]]:
-    with get_connection() as conn:
-        init_async_and_idempotency_tables(conn)
+    """Fetch a single job by ID."""
+    with db_conn.get_connection() as conn:
+        init_jobs_table(conn)
         row = conn.execute("SELECT * FROM background_jobs WHERE job_id = ?", (job_id.strip(),)).fetchone()
         if not row:
             return None
-        item = dict(row)
-        item["payload"] = json.loads(item.pop("payload_json") or "{}")
-        item["result"] = json.loads(item["result_json"]) if item.get("result_json") else None
-        item.pop("result_json", None)
-        return item
+        return _deserialize_job_row(row)
 
 
 def lista_jobs(limite: int = 30) -> list[dict[str, Any]]:
-    with get_connection() as conn:
-        init_async_and_idempotency_tables(conn)
+    """Return the most recently created background jobs."""
+    with db_conn.get_connection() as conn:
+        init_jobs_table(conn)
         rows = conn.execute(
             "SELECT * FROM background_jobs ORDER BY created_at DESC LIMIT ?",
             (limite,),
         ).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            item = dict(r)
-            item["payload"] = json.loads(item.pop("payload_json") or "{}")
-            item["result"] = json.loads(item["result_json"]) if item.get("result_json") else None
-            item.pop("result_json", None)
-            out.append(item)
-        return out
+        return [_deserialize_job_row(r) for r in rows]
 
 
 def _processa_singolo_job() -> bool:
-    """Estrae ed esegue il prossimo job PENDING pronto; restituisce True se ha lavorato un job."""
+    """Claim and execute the next ready PENDING job. Return True if a job was processed."""
     now = datetime.now(TZ_ROME)
     now_iso = now.isoformat(timespec="seconds")
 
-    with get_connection() as conn:
-        init_async_and_idempotency_tables(conn)
+    with db_conn.get_connection() as conn:
+        init_jobs_table(conn)
         row = conn.execute(
             """
             SELECT job_id, job_type, payload_json, attempts, max_retries
@@ -235,29 +160,33 @@ def _processa_singolo_job() -> bool:
 
     handler = _JOB_HANDLERS.get(job_type)
     if not handler:
-        with get_connection() as conn:
+        with db_conn.get_connection() as conn:
             conn.execute(
                 """
                 UPDATE background_jobs
                 SET status = 'FAILED', error_msg = ?, updated_at = ?
                 WHERE job_id = ?
                 """,
-                (f"Nessun handler registrato per '{job_type}'.", datetime.now(TZ_ROME).isoformat(timespec="seconds"), job_id),
+                (
+                    f"Nessun handler registrato per '{job_type}'.",
+                    datetime.now(TZ_ROME).isoformat(timespec="seconds"),
+                    job_id,
+                ),
             )
             conn.commit()
         return True
 
     try:
-        risultato = handler(payload)
+        result = handler(payload)
         done_iso = datetime.now(TZ_ROME).isoformat(timespec="seconds")
-        with get_connection() as conn:
+        with db_conn.get_connection() as conn:
             conn.execute(
                 """
                 UPDATE background_jobs
                 SET status = 'DONE', result_json = ?, error_msg = NULL, updated_at = ?
                 WHERE job_id = ?
                 """,
-                (json.dumps(risultato, ensure_ascii=False, default=str), done_iso, job_id),
+                (json.dumps(result, ensure_ascii=False, default=str), done_iso, job_id),
             )
             conn.commit()
     except Exception as exc:
@@ -266,19 +195,19 @@ def _processa_singolo_job() -> bool:
         if attempts < max_retries:
             backoff_sec = 2 ** attempts
             next_iso = (err_now + timedelta(seconds=backoff_sec)).isoformat(timespec="seconds")
-            stato_nuovo = "PENDING"
+            next_status = "PENDING"
         else:
             next_iso = err_iso
-            stato_nuovo = "FAILED"
+            next_status = "FAILED"
 
-        with get_connection() as conn:
+        with db_conn.get_connection() as conn:
             conn.execute(
                 """
                 UPDATE background_jobs
                 SET status = ?, error_msg = ?, next_run_at = ?, updated_at = ?
                 WHERE job_id = ?
                 """,
-                (stato_nuovo, str(exc)[:500], next_iso, err_iso, job_id),
+                (next_status, str(exc)[:500], next_iso, err_iso, job_id),
             )
             conn.commit()
 
@@ -286,22 +215,40 @@ def _processa_singolo_job() -> bool:
 
 
 def _worker_loop() -> None:
-    while True:
+    while not _STOP_EVENT.is_set():
         try:
             processed = _processa_singolo_job()
             if not processed:
                 _WAKE_EVENT.wait(timeout=2.0)
                 _WAKE_EVENT.clear()
         except Exception:
-            time.sleep(2.0)
+            if _STOP_EVENT.wait(timeout=2.0):
+                break
 
 
 def avvia_worker_job() -> None:
-    """Avvia in modo idempotente il thread worker daemon per la coda asincrona."""
-    global _WORKER_STARTED
+    """Idempotently start the background daemon worker thread."""
+    global _WORKER_THREAD
     with _WORKER_LOCK:
-        if _WORKER_STARTED:
+        if _WORKER_THREAD is not None and _WORKER_THREAD.is_alive():
             return
-        t = threading.Thread(target=_worker_loop, name="SupervisorHQ-JobWorker", daemon=True)
-        t.start()
-        _WORKER_STARTED = True
+        _STOP_EVENT.clear()
+        thread = threading.Thread(target=_worker_loop, name="SupervisorHQ-JobWorker", daemon=True)
+        thread.start()
+        _WORKER_THREAD = thread
+
+
+def stop_worker_job(timeout: float = 2.0) -> None:
+    """Signal the background worker thread to stop cleanly (invoked on FastAPI shutdown)."""
+    global _WORKER_THREAD
+    with _WORKER_LOCK:
+        thread = _WORKER_THREAD
+        if thread is None:
+            return
+        _STOP_EVENT.set()
+        _WAKE_EVENT.set()
+    if thread.is_alive():
+        thread.join(timeout=timeout)
+    with _WORKER_LOCK:
+        if _WORKER_THREAD is thread and not thread.is_alive():
+            _WORKER_THREAD = None

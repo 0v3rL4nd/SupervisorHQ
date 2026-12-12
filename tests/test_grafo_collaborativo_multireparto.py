@@ -6,22 +6,23 @@ import ollama
 import pytest
 
 from src.agents import supervisor as sup_mod
-from src.core import database as db_mod
-from src.core import security_guard as sec_mod
+from src.core import db as db_mod
+from src.core import security as sec_mod
+from src.core.db import connection as db_conn
 from src.workflow import graph as graph_mod
 
 
 @pytest.fixture
 def grafo_multireparto_env(monkeypatch, tmp_path):
     db_file = tmp_path / "grafo_collab.db"
-    monkeypatch.setattr(db_mod, "DB_PATH", str(db_file))
+    monkeypatch.setattr(db_conn, "DB_PATH", str(db_file))
 
     def apri_conn() -> sqlite3.Connection:
         conn = sqlite3.connect(str(db_file))
         conn.row_factory = sqlite3.Row
         return conn
 
-    monkeypatch.setattr(db_mod, "get_connection", apri_conn)
+    monkeypatch.setattr(db_conn, "get_connection", apri_conn)
     db_mod.inizializza_database()
 
     ordine_esecuzione: list[str] = []

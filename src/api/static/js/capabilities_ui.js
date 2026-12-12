@@ -1,55 +1,64 @@
-import { caricaPannelloAdminUtenti } from "./admin_users.js";
+/**
+ * Capability-driven UI visibility, sidebar group auto-hiding, and SOC/Admin panel bootstrap.
+ */
+
+import { el } from './dom.js';
+import { getCurrentCaps, haTool, setCurrentCaps } from './session.js';
+import { caricaPannelloAdminUtenti } from './admin_users.js';
 import {
     caricaPolicyMatrix,
     renderPolicyMatrix,
     ripristinaPolicyDefault,
-} from "./admin_policy.js";
-import { caricaSessioniSoc } from "./admin_soc_sessions.js";
-
-let currentCaps = { modules: [], tools: [], is_admin: false, username: "", assegnazioni: [] };
-
-export function getCurrentCaps() {
-    return currentCaps;
-}
-
-export function haTool(toolName) {
-    return Boolean(currentCaps.is_admin || (currentCaps.tools || []).includes(toolName));
-}
+} from './admin_policy.js';
+import { caricaSessioniSoc } from './admin_soc_sessions.js';
 
 export function applicaCapabilitiesUI(caps) {
-    currentCaps = caps || { modules: [], tools: [], is_admin: false, username: "", assegnazioni: [] };
+    const currentCaps = setCurrentCaps(caps);
     const allowedModules = new Set(currentCaps.modules || []);
 
-    document.querySelectorAll("[data-module]").forEach((el) => {
-        const mod = el.getAttribute("data-module");
-        el.style.display = allowedModules.has(mod) ? "" : "none";
+    document.querySelectorAll('[data-module]').forEach((node) => {
+        const mod = node.getAttribute('data-module');
+        node.style.display = currentCaps.is_admin || allowedModules.has(mod) ? '' : 'none';
     });
 
-    document.querySelectorAll("[data-tool]").forEach((el) => {
-        const tool = el.getAttribute("data-tool");
-        el.style.display = haTool(tool) ? "" : "none";
+    document.querySelectorAll('.sidebar-group').forEach((group) => {
+        const moduleButtons = Array.from(group.querySelectorAll('.tab-btn[data-module]'));
+        if (!moduleButtons.length) return;
+        const anyVisible = moduleButtons.some((btn) => btn.style.display !== 'none');
+        group.style.display = anyVisible ? '' : 'none';
     });
 
-    const badgeContainer = document.getElementById("user-roles-badges");
+    document.querySelectorAll('[data-tool]').forEach((node) => {
+        const tool = node.getAttribute('data-tool');
+        node.style.display = haTool(tool) ? '' : 'none';
+    });
+
+    const badgeContainer = document.getElementById('user-roles-badges');
     if (badgeContainer) {
-        const items = (currentCaps.assegnazioni || []).map(
-            (a) => `<span class="badge role-badge role-${a.ruolo}">${a.ruolo.toUpperCase()} · ${a.reparto}</span>`
-        );
-        badgeContainer.innerHTML = items.join(" ");
+        const badges = (currentCaps.assegnazioni || []).map((a) => {
+            const roleSafe = String(a.ruolo || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+            return el('span', {
+                className: `badge role-badge role-${roleSafe}`,
+                textContent: `${String(a.ruolo || '').toUpperCase()} · ${a.reparto || ''}`,
+            });
+        });
+        badgeContainer.replaceChildren(...badges);
     }
 
-    if (allowedModules.has("users_roles_admin")) {
+    if (currentCaps.is_admin || allowedModules.has('users_roles_admin')) {
         caricaPannelloAdminUtenti();
     }
-    if (allowedModules.has("policy_view")) {
+    if (currentCaps.is_admin || allowedModules.has('policy_view')) {
         caricaPolicyMatrix();
     }
-    if (allowedModules.has("security_sessions")) {
+    if (currentCaps.is_admin || allowedModules.has('security_sessions')) {
         caricaSessioniSoc();
     }
 }
 
 export {
+    getCurrentCaps,
+    haTool,
     caricaPannelloAdminUtenti,
     caricaPolicyMatrix,
     renderPolicyMatrix,

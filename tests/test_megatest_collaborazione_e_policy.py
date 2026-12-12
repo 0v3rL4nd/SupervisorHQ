@@ -9,14 +9,16 @@ import ollama
 import pytest
 
 from src.agents import (
-    admin_agent,
+    billing_agent,
+    minutes as minutes_mod,
     supervisor as sup_mod,
     support_agent,
-    ticket_resolution_agent, minutes_agent,
+    ticket_resolution_agent,
 )
-from src.core import database as db_mod
-from src.core import security_guard as sec_mod
+from src.core import db as db_mod
+from src.core import security as sec_mod
 from src.core.auth import CurrentUser
+from src.core.db import connection as db_conn
 from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
 from src.core.policy_pep import ApprovalRequiredError, PolicyDeniedError, execute_with_policy
 from src.tools import (
@@ -34,42 +36,27 @@ from src.workflow import graph as graph_mod
 
 @pytest.fixture
 def ambiente_completo(monkeypatch, tmp_path):
-    """Isola SQLite (principale + fatture), sandbox docs/temp_invoices e mocka servizi esterni."""
+    """Isola SQLite unificato, sandbox docs/temp_invoices e mocka servizi esterni."""
     main_db = tmp_path / "supervisorhq_test.db"
-    fatture_db = tmp_path / "fatture_test.db"
     docs_dir = tmp_path / "docs"
     temp_inv_dir = tmp_path / "temp_invoices"
     docs_dir.mkdir(parents=True, exist_ok=True)
     temp_inv_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Patch DB principale (audit log, dipendenti, verbali, ticket, catalogo, KB)
-    monkeypatch.setattr(db_mod, "DB_PATH", str(main_db))
-    monkeypatch.setattr(ticket_tools, "DB_PATH", main_db)
-    monkeypatch.setattr(sales_tools, "DB_PATH", main_db)
+    # 1. Patch DB principale unificato (audit log, dipendenti, verbali, ticket, fatture, catalogo, KB)
+    monkeypatch.setattr(db_conn, "DB_PATH", str(main_db))
 
     def _conn_main() -> sqlite3.Connection:
         conn = sqlite3.connect(str(main_db))
         conn.row_factory = sqlite3.Row
         return conn
 
-    monkeypatch.setattr(db_mod, "get_connection", _conn_main)
+    monkeypatch.setattr(db_conn, "get_connection", _conn_main)
     db_mod.inizializza_database()
     ticket_tools.inizializza_tabella_ticket()
 
-    # Tabella soluzioni (catalogo) per sales_tools e minutes_agent
+    # Seed catalogo, utenti e fattura di test sul DB unificato
     with _conn_main() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS soluzioni (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                titolo TEXT NOT NULL,
-                descrizione TEXT NOT NULL,
-                prezzo TEXT NOT NULL,
-                icona TEXT DEFAULT '🚀',
-                prompt_precompilato TEXT DEFAULT ''
-            )
-            """
-        )
         conn.execute(
             """
             INSERT INTO soluzioni (titolo, descrizione, prezzo, icona, prompt_precompilato)
@@ -83,7 +70,6 @@ def ambiente_completo(monkeypatch, tmp_path):
                 "Vorrei maggiori informazioni su Suite Enterprise AI.",
             ),
         )
-        # Inserisce utenti di test con ruoli e reparti diversi
         for uname, nome, ruolo, reparto, email in [
             ("op_supporto", "Luca Bianchi", "OPERATORE", "Assistenza Tecnica", "luca@azienda.it"),
             ("mgr_contab", "Elena Conti", "ROLE_MANAGER", "Amministrazione", "elena@azienda.it"),
@@ -96,27 +82,13 @@ def ambiente_completo(monkeypatch, tmp_path):
                 """,
                 (uname, nome, ruolo, reparto, email),
             )
-        conn.commit()
-
-    # 2. Patch DB fatture isolato
-    monkeypatch.setattr(billing_tools, "DB_FATTURE_PATH", fatture_db)
-    with sqlite3.connect(str(fatture_db)) as fconn:
-        fconn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS fatture (
-                numero_fattura TEXT PRIMARY KEY,
-                importo REAL NOT NULL,
-                stato TEXT NOT NULL
-            )
-            """
-        )
-        fconn.execute(
+        conn.execute(
             "INSERT INTO fatture (numero_fattura, importo, stato) VALUES (?, ?, ?)",
             ("F-2026/001", 800.0, "DA_PAGARE"),
         )
-        fconn.commit()
+        conn.commit()
 
-    # 3. Patch sandbox filesystem (docs e temp_invoices)
+    # 2. Patch sandbox filesystem (docs e temp_invoices)
     monkeypatch.setattr(email_tools, "DOCS_DIR", str(docs_dir.resolve()))
     monkeypatch.setattr(pdf_tools, "TEMP_DIR", str(temp_inv_dir.resolve()))
     file_lecito = docs_dir / "listino_2026.txt"
@@ -133,7 +105,7 @@ def ambiente_completo(monkeypatch, tmp_path):
             }
         return {"sicuro": True, "livello_rischio": "BASSO", "motivo": ""}
 
-    for mod in (sec_mod, sup_mod, minutes_agent, ticket_resolution_agent):
+    for mod in (sec_mod, sup_mod, minutes_mod, ticket_resolution_agent):
         if hasattr(mod, "analizza_sicurezza_testo"):
             monkeypatch.setattr(mod, "analizza_sicurezza_testo", _firewall_deterministico)
 
@@ -178,7 +150,7 @@ def ambiente_completo(monkeypatch, tmp_path):
 
     return {
         "main_db": main_db,
-        "fatture_db": fatture_db,
+        "fatture_db": main_db,
         "docs_dir": docs_dir,
         "temp_inv_dir": temp_inv_dir,
         "email_inviate": email_inviate,
@@ -324,7 +296,7 @@ def test_grafo_collaborativo_multireparto_e_blocco_firewall(ambiente_completo, m
             }
         }
 
-    for mod in (ollama, sup_mod, support_agent, admin_agent):
+    for mod in (ollama, sup_mod, support_agent, billing_agent):
         if hasattr(mod, "ollama"):
             monkeypatch.setattr(mod.ollama, "chat", _mock_ollama_chat)
     monkeypatch.setattr(ollama, "chat", _mock_ollama_chat)
@@ -403,7 +375,7 @@ def test_minutes_agent_dual_approval_e_ticket_resolution(ambiente_completo, monk
         azione_id = int(row["id"])
 
     # Senza dual_approved=True -> viene fermata in ATTENZIONE (DOPPIA CONFERMA RICHIESTA)
-    esito_attesa = minutes_agent.esegui_azione_verbale(
+    esito_attesa = minutes_mod.esegui_azione_verbale(
         azione_id=azione_id,
         username="adm_root",
         is_admin=True,
@@ -414,7 +386,7 @@ def test_minutes_agent_dual_approval_e_ticket_resolution(ambiente_completo, monk
     assert billing_tools.cerca_fattura("F-2026/001") is not None
 
     # Con dual_approved=True -> viene eseguita regolarmente
-    esito_ok = minutes_agent.esegui_azione_verbale(
+    esito_ok = minutes_mod.esegui_azione_verbale(
         azione_id=azione_id,
         username="adm_root",
         is_admin=True,

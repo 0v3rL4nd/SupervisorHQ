@@ -1,28 +1,19 @@
 from __future__ import annotations
 
-import sys
 from typing import Iterable, Optional
 from fastapi import Depends, HTTPException, Request, status
 
 from src.core.auth import CurrentUser, RoleAssignment, normalizza_ruolo
-from src.core.database import ottieni_assegnazioni_dipendente, ottieni_dipendente
-from src.core.security import estrai_payload_token, verifica_admin
+from src.core.db import users as users_repo
+from src.core.security import estrai_payload_token, get_current_username
 
 
 def build_current_user(username: str, jti: str = "") -> CurrentUser:
-    """Ricostruisce CurrentUser dal DB con tutte le assegnazioni (ruolo, reparto) e jti JWT."""
-    db_facade = sys.modules.get("src.core.database")
-    get_dip_fn = getattr(db_facade, "ottieni_dipendente", ottieni_dipendente) if db_facade else ottieni_dipendente
-    get_ass_fn = (
-        getattr(db_facade, "ottieni_assegnazioni_dipendente", ottieni_assegnazioni_dipendente)
-        if db_facade
-        else ottieni_assegnazioni_dipendente
-    )
-
-    dip = get_dip_fn(username) or {}
+    """Reconstruct CurrentUser from SQLite with all (role, department) assignments and JWT jti."""
+    dip = users_repo.ottieni_dipendente(username) or {}
     ruolo_primario = normalizza_ruolo(dip.get("ruolo"))
     reparto_primario = str(dip.get("reparto") or "Generale").strip() or "Generale"
-    raw_ass = get_ass_fn(username)
+    raw_ass = users_repo.ottieni_assegnazioni_dipendente(username)
     if not raw_ass and dip:
         raw_ass = [{"ruolo": ruolo_primario, "reparto": reparto_primario}]
     assegnazioni = [
@@ -37,15 +28,16 @@ def build_current_user(username: str, jti: str = "") -> CurrentUser:
         assegnazioni=assegnazioni,
     )
 
+
 def get_current_employee(
     request: Request,
     payload: Optional[dict] = Depends(estrai_payload_token),
 ) -> CurrentUser:
-    """Dependency base: qualsiasi dipendente autenticato (supporta anche override di `verifica_admin` nei test)."""
+    """Base FastAPI dependency: any authenticated employee (also supports get_current_username override in tests)."""
     if payload is not None:
         return build_current_user(username=str(payload["sub"]), jti=str(payload.get("jti") or ""))
 
-    override_fn = request.app.dependency_overrides.get(verifica_admin)
+    override_fn = request.app.dependency_overrides.get(get_current_username)
     if callable(override_fn):
         return build_current_user(username=str(override_fn()), jti="test-override")
 
@@ -82,6 +74,19 @@ def require_department(*reparti_ammessi: str, ruoli_ammessi: set[str] | None = N
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Permessi insufficienti: richiesto reparto {sorted(reparti_ammessi)}{ruoli_msg}.",
+        )
+
+    return _checker
+
+
+def require_any_manager():
+    """FastAPI dependency allowing any department manager or global admin."""
+    def _checker(user: CurrentUser = Depends(get_current_employee)) -> CurrentUser:
+        if user.is_admin or any(a.ruolo == "manager" for a in user.tutte_le_assegnazioni()):
+            return user
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permessi insufficienti: richiesto ruolo manager di reparto o amministratore.",
         )
 
     return _checker

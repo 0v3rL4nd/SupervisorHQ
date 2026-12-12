@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Optional
 
-from src.core.db.connection import get_connection
+from src.core.db import connection as db_conn
 
 
 def salva_verbale_con_azioni(
@@ -15,7 +15,7 @@ def salva_verbale_con_azioni(
     azioni: list[dict],
 ) -> int:
     """Salva un verbale e tutte le azioni estratte in stato iniziale DA_CONFERMARE."""
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         cur = conn.execute(
             "INSERT INTO verbali (username_creatore, titolo, fonte, testo_originale, riepilogo) VALUES (?, ?, ?, ?, ?)",
             (username, titolo, fonte, testo_originale, riepilogo),
@@ -42,36 +42,38 @@ def salva_verbale_con_azioni(
 
 
 def lista_verbali(username: str | None = None, is_admin: bool = False) -> list[dict]:
-    """Restituisce i verbali filtrando le azioni per assegnatario (admin vede tutto)."""
-    with get_connection() as conn:
+    """Return meeting minutes with their actions filtered by assignee (admins see all)."""
+    with db_conn.get_connection() as conn:
         verbali_rows = conn.execute("SELECT * FROM verbali ORDER BY data_creazione DESC").fetchall()
-        risultato = []
+        if not verbali_rows:
+            return []
+
+        if is_admin or not username:
+            azioni_rows = conn.execute("SELECT * FROM verbali_azioni ORDER BY id ASC").fetchall()
+        else:
+            azioni_rows = conn.execute(
+                "SELECT * FROM verbali_azioni WHERE assegnatario_username = ? ORDER BY id ASC",
+                (username,),
+            ).fetchall()
+
+        azioni_per_verbale: dict[int, list[dict]] = {}
+        for row in azioni_rows:
+            action_dict = {**dict(row), "payload": json.loads(row["payload_json"])}
+            azioni_per_verbale.setdefault(int(row["verbale_id"]), []).append(action_dict)
+
+        risultato: list[dict] = []
         for v in verbali_rows:
             v_dict = dict(v)
-            if is_admin or not username:
-                azioni_rows = conn.execute(
-                    "SELECT * FROM verbali_azioni WHERE verbale_id = ? ORDER BY id ASC",
-                    (v_dict["id"],),
-                ).fetchall()
-            else:
-                azioni_rows = conn.execute(
-                    """
-                    SELECT * FROM verbali_azioni
-                    WHERE verbale_id = ? AND assegnatario_username = ?
-                    ORDER BY id ASC
-                    """,
-                    (v_dict["id"], username),
-                ).fetchall()
-                if not azioni_rows:
-                    continue
-
-            v_dict["azioni"] = [{**dict(a), "payload": json.loads(a["payload_json"])} for a in azioni_rows]
+            azioni = azioni_per_verbale.get(int(v_dict["id"]), [])
+            if not is_admin and username and not azioni:
+                continue
+            v_dict["azioni"] = azioni
             risultato.append(v_dict)
         return risultato
 
 
 def ottieni_azione_verbale(azione_id: int) -> Optional[dict]:
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         row = conn.execute("SELECT * FROM verbali_azioni WHERE id = ?", (azione_id,)).fetchone()
         if not row:
             return None
@@ -83,7 +85,7 @@ def ottieni_azione_verbale(azione_id: int) -> Optional[dict]:
 def aggiorna_stato_azione_verbale(
     azione_id: int, stato: str, esito: str, eseguito_da: str | None = None
 ) -> bool:
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         cur = conn.execute(
             """
             UPDATE verbali_azioni
@@ -100,7 +102,7 @@ def aggiorna_azione_verbale(
     azione_id: int, descrizione: str | None = None, payload: dict | None = None
 ) -> bool:
     """Aggiorna descrizione/payload di un'azione e la riporta in DA_CONFERMARE."""
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         row = conn.execute(
             "SELECT descrizione, payload_json FROM verbali_azioni WHERE id = ?",
             (azione_id,),
@@ -123,7 +125,7 @@ def aggiorna_azione_verbale(
 
 
 def elimina_verbale(verbale_id: int) -> bool:
-    with get_connection() as conn:
+    with db_conn.get_connection() as conn:
         conn.execute("DELETE FROM verbali_azioni WHERE verbale_id = ?", (verbale_id,))
         cur = conn.execute("DELETE FROM verbali WHERE id = ?", (verbale_id,))
         conn.commit()

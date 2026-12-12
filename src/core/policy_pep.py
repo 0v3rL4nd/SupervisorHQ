@@ -9,7 +9,7 @@ from src.core.policy_engine import (
     PolicyEngine,
     PolicyRequest,
 )
-from src.core.security_guard import ispeziona_output_dlp
+from src.core.security import ispeziona_output_dlp
 
 
 class PolicyDeniedError(PermissionError):
@@ -155,15 +155,19 @@ def execute_with_policy(
     params: Optional[Dict[str, Any]] = None,
     delegation_chain: Optional[List[str]] = None,
     approved: bool = False,
+    dual_approved: Optional[bool] = None,
     apply_dlp: bool = True,
     log_fn: Optional[Callable[..., None]] = None,
     dlp_fn: Optional[Callable[[str, str], Dict[str, Any]]] = None,
 ) -> Any:
     """
-    Enforcement completo:
-    1. Valuta e applica la policy (fail-closed).
-    2. Blocca per HITL (SINGLE/DUAL) se `approved=False`.
-    3. Esegue `tool_fn` e applica Output DLP ricorsivo sul risultato se richiesto.
+    Full Policy Enforcement Point:
+    1. Evaluate policy (fail-closed) once via `enforce_policy`.
+    2. Enforce HITL gates:
+       - `AUTO_EXECUTE`: always allowed.
+       - `SINGLE_APPROVAL`: requires `approved` (or `dual_approved`).
+       - `DUAL_APPROVAL`: requires `dual_approved` when explicitly provided, else falls back to `approved`.
+    3. Execute `tool_fn` and apply recursive Output DLP when `apply_dlp=True`.
     """
     req = PolicyRequest(
         user=user,
@@ -185,8 +189,13 @@ def execute_with_policy(
         log_fn=log_fn,
     )
 
-    if decision.autonomy_level in {AutonomyLevel.SINGLE_APPROVAL, AutonomyLevel.DUAL_APPROVAL} and not approved:
-        raise ApprovalRequiredError(decision, req)
+    if decision.autonomy_level == AutonomyLevel.DUAL_APPROVAL:
+        is_dual_ok = approved if dual_approved is None else bool(dual_approved)
+        if not is_dual_ok:
+            raise ApprovalRequiredError(decision, req)
+    elif decision.autonomy_level == AutonomyLevel.SINGLE_APPROVAL:
+        if not (approved or bool(dual_approved)):
+            raise ApprovalRequiredError(decision, req)
 
     risultato = tool_fn(**(params or {}))
 
@@ -200,7 +209,7 @@ def execute_with_policy(
         azione="TOOL_EXECUTED",
         attore=user.username,
         contesto=contesto_str,
-        dettaglio=f"{decision.matched_rule}: eseguito (approved={approved})",
+        dettaglio=f"{decision.matched_rule}: eseguito (approved={approved}, dual_approved={dual_approved})",
     )
 
     if apply_dlp:

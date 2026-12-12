@@ -1,3 +1,7 @@
+/**
+ * Centralized HTTP client helpers (JSON, FormData uploads, and authenticated binary downloads).
+ */
+
 export const getToken = () => localStorage.getItem('shq_token') || '';
 export const setToken = (t) => {
     if (t) {
@@ -6,9 +10,10 @@ export const setToken = (t) => {
 };
 export const clearToken = () => localStorage.removeItem('shq_token');
 
-export async function apiFetch(url, options = {}, requiresAuth = false) {
+function buildHeaders(options = {}, requiresAuth = false) {
+    const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
     const headers = {
-        'Content-Type': 'application/json',
+        ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
         ...(options.headers || {}),
     };
 
@@ -19,7 +24,11 @@ export async function apiFetch(url, options = {}, requiresAuth = false) {
         }
         headers['Authorization'] = `Bearer ${token}`;
     }
+    return headers;
+}
 
+export async function apiFetch(url, options = {}, requiresAuth = false) {
+    const headers = buildHeaders(options, requiresAuth);
     const res = await fetch(url, { ...options, headers });
 
     if (res.status === 401 && requiresAuth) {
@@ -33,6 +42,32 @@ export async function apiFetch(url, options = {}, requiresAuth = false) {
         throw new Error(data.detail || `Errore HTTP ${res.status}`);
     }
     return data;
+}
+
+export async function apiDownload(url, fallbackFilename, requiresAuth = true) {
+    const headers = buildHeaders({ headers: {} }, requiresAuth);
+    delete headers['Content-Type'];
+
+    const res = await fetch(url, { headers });
+    if (res.status === 401 && requiresAuth) {
+        clearToken();
+        window.dispatchEvent(new CustomEvent('shq:unauthorized'));
+        throw new Error('UNAUTHORIZED');
+    }
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Errore HTTP ${res.status}`);
+    }
+
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = fallbackFilename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
 }
 
 export async function fetchCapabilities() {

@@ -6,14 +6,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.api import server as server_mod
-from src.core import database as db_mod
+from src.api.routers import chat_collab as chat_collab_mod
+from src.core import db as db_mod
 from src.core import rbac_rag as rag_mod
-from src.core import security_guard as sec_mod
+from src.core import security as sec_mod
 from src.core.auth import CurrentUser
-from src.core.db.catalog_emails import ottieni_tutte_le_soluzioni
-from src.core.db.connection import get_connection, DB_PATH
-from src.core.db.security_repo import lista_tutti_ticket
-from src.core.db.users import ottieni_dipendente
+from src.core.db import connection as db_conn
+from src.core.db import users as users_repo
 from src.tools import billing_tools as bill_mod
 from src.tools import calendar_tools as cal_mod
 from src.tools import email_tools as mail_mod
@@ -28,14 +27,14 @@ def _patch_se_presente(monkeypatch, target, attr_name: str, valore) -> None:
 @pytest.fixture
 def chat_sicura_env(monkeypatch, tmp_path):
     db_file = tmp_path / "chat_sicura.db"
-    monkeypatch.setattr(db_mod, "DB_PATH", str(db_file))
+    monkeypatch.setattr(db_conn, "DB_PATH", str(db_file))
 
     def apri_conn() -> sqlite3.Connection:
         conn = sqlite3.connect(str(db_file))
         conn.row_factory = sqlite3.Row
         return conn
 
-    monkeypatch.setattr(db_mod, "get_connection", apri_conn)
+    monkeypatch.setattr(db_conn, "get_connection", apri_conn)
     db_mod.inizializza_database()
     with apri_conn() as conn:
         rag_mod.init_rag_tables(conn)
@@ -54,9 +53,12 @@ def chat_sicura_env(monkeypatch, tmp_path):
         },
     }
 
+    monkeypatch.setattr(users_repo, "ottieni_dipendente", lambda u: utenti.get(u))
     monkeypatch.setattr(db_mod, "ottieni_dipendente", lambda u: utenti.get(u))
     monkeypatch.setattr(db_mod, "lista_tutti_ticket", lambda: [])
     monkeypatch.setattr(db_mod, "ottieni_tutte_le_soluzioni", lambda: [])
+    _patch_se_presente(monkeypatch, chat_collab_mod, "lista_tutti_ticket", lambda: [])
+    _patch_se_presente(monkeypatch, chat_collab_mod, "ottieni_tutte_le_soluzioni", lambda: [])
     monkeypatch.setattr(bill_mod, "ottieni_tutte_le_fatture", lambda: [])
     monkeypatch.setattr(cal_mod, "ottieni_prossimi_eventi", lambda username: "Nessun evento.")
     monkeypatch.setattr(mail_mod, "leggi_email_non_lette", lambda username, limite=10: [])
@@ -119,7 +121,7 @@ def chat_sicura_env(monkeypatch, tmp_path):
     _patch_se_presente(monkeypatch, server_mod, "ollama", ollama)
 
     utente_attivo = {"username": "giulia.sup"}
-    server_mod.app.dependency_overrides[server_mod.verifica_admin] = lambda: utente_attivo["username"]
+    server_mod.app.dependency_overrides[server_mod.get_current_username] = lambda: utente_attivo["username"]
 
     client = TestClient(server_mod.app)
     try:

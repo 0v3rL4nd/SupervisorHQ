@@ -1,19 +1,15 @@
+"""Google Calendar free/busy and event management tools with PolicyEngine PEP wrappers."""
+
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 
 from googleapiclient.discovery import build
 
 from src.core.auth import CurrentUser
-from src.core.database import registra_evento_sicurezza
+from src.core.config import TZ_ROME as TZ_ROMA
 from src.core.google_auth import ottieni_credenziali_utente
-from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
-from src.core.policy_pep import execute_with_policy
-from src.core.security_guard import ispeziona_output_dlp
-
-TZ_ROMA = ZoneInfo("Europe/Rome")
-_CALENDAR_POLICY = PolicyEngine()
+from src.tools._policy import run_protected_tool
 
 
 def _ottieni_servizio_calendar(username: str = "admin"):
@@ -86,7 +82,6 @@ def verifica_disponibilita(
     if not conflitti:
         return {"libero": True, "alternative": [], "conflitti": {}}
 
-    # Cerca fino a 3 slot alternativi liberi nelle ore lavorative (09:00 - 18:00)
     alternative = []
     candidato = inizio + timedelta(minutes=60)
     for _ in range(8):
@@ -197,43 +192,6 @@ def cancella_appuntamento(email_cliente: str, username: str = "admin") -> str:
     return f"CANCELLATO: Appuntamento '{evento.get('summary')}' annullato con successo."
 
 
-# ==========================================
-# WRAPPER PROTETTI VIA POLICY ENGINE + PEP
-# ==========================================
-def _esegui_calendar_protetto(
-    *,
-    user: CurrentUser,
-    agent_name: str,
-    tool_name: str,
-    action_type: str,
-    tool_fn,
-    params: dict,
-    approved: bool = False,
-):
-    dec = _CALENDAR_POLICY.evaluate(
-        PolicyRequest(
-            user=user,
-            agent_name=agent_name,
-            tool_name=tool_name,
-            action_type=action_type,
-            params=params,
-            delegation_chain=[agent_name],
-        )
-    )
-    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else approved
-    return execute_with_policy(
-        engine=_CALENDAR_POLICY,
-        user=user,
-        agent_name=agent_name,
-        tool_name=tool_name,
-        action_type=action_type,
-        tool_fn=tool_fn,
-        params=params,
-        approved=eff_approved,
-        log_fn=registra_evento_sicurezza,
-        dlp_fn=ispeziona_output_dlp,
-    )
-
 def verifica_disponibilita_protetta(
     data_ora_iso: str,
     durata_minuti: int = 60,
@@ -242,7 +200,7 @@ def verifica_disponibilita_protetta(
     user: CurrentUser,
     agent_name: str = "Agenda",
 ) -> dict:
-    return _esegui_calendar_protetto(
+    return run_protected_tool(
         user=user,
         agent_name=agent_name,
         tool_name="calendar_read_freebusy",
@@ -274,7 +232,7 @@ def prenota_appuntamento_protetto(
     agent_name: str = "Agenda",
     approved: bool = False,
 ) -> str:
-    return _esegui_calendar_protetto(
+    return run_protected_tool(
         user=user,
         agent_name=agent_name,
         tool_name="calendar_create_event",
@@ -303,10 +261,10 @@ def cancella_appuntamento_protetto(
     email_cliente: str,
     *,
     user: CurrentUser,
-    agent_name: str = "Catalogo",
+    agent_name: str = "Agenda",
     approved: bool = False,
 ) -> str:
-    return _esegui_calendar_protetto(
+    return run_protected_tool(
         user=user,
         agent_name=agent_name,
         tool_name="record_delete",

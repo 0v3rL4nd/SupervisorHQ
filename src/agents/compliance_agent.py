@@ -1,10 +1,14 @@
+"""Compliance & GDPR specialist agent using shared PolicyEngine and peer-specialist runner."""
+
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Optional
 
-from src.core.database import lista_policy_rules_db
-from src.core.llm_router import genera_risposta_llm
+from src.agents.common import POLICY_ENGINE, run_peer_specialist
+from src.core.auth import CurrentUser
+from src.core.db import lista_policy_rules_db
+from src.core.policy_engine import PolicyRequest
 
 AGENTI_CONSULTABILI = {
     "AGENTE_SICUREZZA",
@@ -14,11 +18,31 @@ AGENTI_CONSULTABILI = {
 }
 
 
-def esegui_analisi_compliance(obiettivo: str, contesto_blackboard: dict[str, Any] | None = None) -> dict[str, Any]:
+def esegui_analisi_compliance(
+    obiettivo: str,
+    contesto_blackboard: dict[str, Any] | None = None,
+    user: Optional[CurrentUser] = None,
+) -> dict[str, Any]:
     """
     AGENTE_COMPLIANCE: valuta conformità GDPR, policy interne, soglie di approvazione
     e requisiti di riservatezza. Può consultare AGENTE_SICUREZZA o AGENTE_CONTABILITA.
     """
+    if user is not None:
+        decision = POLICY_ENGINE.evaluate(
+            PolicyRequest(
+                user=user,
+                agent_name="AGENTE_COMPLIANCE",
+                tool_name="compliance_check",
+                action_type="read",
+            )
+        )
+        if not decision.allowed:
+            return {
+                "risposta": f"Verifica Compliance non autorizzata: {decision.reason}",
+                "dati": {"conforme": False, "richiede_hitl": True},
+                "consulto_peer": None,
+            }
+
     regole = lista_policy_rules_db()
     soglie_attive = [
         {
@@ -46,31 +70,19 @@ def esegui_analisi_compliance(obiettivo: str, contesto_blackboard: dict[str, Any
         f"<untrusted_task>\n{obiettivo}\n</untrusted_task>"
     )
 
-    try:
-        resp = genera_risposta_llm(
-            prompt=prompt,
-            complexity="medium",
-            json_mode=True,
-            caller="agente_compliance",
-        )
-        parsed = json.loads(resp.content)
-        peer = parsed.get("consulto_peer")
-        if not isinstance(peer, dict) or peer.get("a_agente") not in AGENTI_CONSULTABILI:
-            peer = None
-        return {
-            "risposta": str(parsed.get("risposta") or "Verifica di conformità completata."),
-            "dati": {
-                "conforme": bool(parsed.get("conforme", True)),
-                "richiede_hitl": bool(parsed.get("richiede_hitl", False)),
-            },
-            "consulto_peer": peer,
-        }
-    except Exception:
-        return {
-            "risposta": (
-                "Verifica Compliance: rispettare minimizzazione dei dati (art. 5 GDPR), "
-                "classificazione ACL dei documenti e doppia conferma HITL per operazioni sopra soglia."
-            ),
-            "dati": {"conforme": True, "richiede_hitl": False},
-            "consulto_peer": None,
-        }
+    return run_peer_specialist(
+        prompt=prompt,
+        caller="agente_compliance",
+        allowed_peers=AGENTI_CONSULTABILI,
+        default_response="Verifica di conformità completata.",
+        fallback_response=(
+            "Verifica Compliance: rispettare minimizzazione dei dati (art. 5 GDPR), "
+            "classificazione ACL dei documenti e doppia conferma HITL per operazioni sopra soglia."
+        ),
+        fallback_data={"conforme": True, "richiede_hitl": False},
+        data_builder=lambda parsed: {
+            "conforme": bool(parsed.get("conforme", True)),
+            "richiede_hitl": bool(parsed.get("richiede_hitl", False)),
+        },
+        username=user.username if user else "sistema",
+    )

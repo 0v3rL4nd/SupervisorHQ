@@ -1,45 +1,15 @@
+"""Unit tests for PolicyEngine PDP evaluation, fail-closed PEP, and dual-approval escalation."""
+
 from __future__ import annotations
 
 import sqlite3
 from unittest.mock import MagicMock
+
 import pytest
 
-from src.core import database as db_mod
-from src.core.auth import CurrentUser
+from src.core import db as db_mod
 from src.core.policy_engine import AutonomyLevel, PolicyEngine
 from src.core.policy_pep import PolicyDeniedError, enforce_policy
-
-
-@pytest.fixture
-def policy_env(monkeypatch, tmp_path):
-    db_file = tmp_path / "test_policy_audit.db"
-    monkeypatch.setattr(db_mod, "DB_PATH", str(db_file))
-
-    conn = sqlite3.connect(str(db_file))
-    conn.execute(
-        """
-        CREATE TABLE security_audit_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL,
-            modulo TEXT NOT NULL,
-            livello_rischio TEXT NOT NULL,
-            azione TEXT NOT NULL,
-            utente_o_mittente TEXT,
-            contesto TEXT,
-            dettaglio TEXT
-        )
-        """
-    )
-    conn.commit()
-    conn.close()
-
-    return {
-        "engine": PolicyEngine(),
-        "db_file": db_file,
-        "admin": CurrentUser(username="admin", ruolo="admin", reparto="Direzione", jti="jti-a"),
-        "manager": CurrentUser(username="marco.mgr", ruolo="manager", reparto="Amministrazione", jti="jti-m"),
-        "operatore": CurrentUser(username="giulia.op", ruolo="operatore", reparto="Assistenza Tecnica", jti="jti-o"),
-    }
 
 
 def _count_audit(db_file, azione: str) -> int:
@@ -50,14 +20,13 @@ def _count_audit(db_file, azione: str) -> int:
         ).fetchone()[0]
 
 
-def test_deny_unknown_tool_role_and_department(policy_env):
-    engine = policy_env["engine"]
-    db_file = policy_env["db_file"]
+def test_deny_unknown_tool_role_and_department(isolated_db, sample_users):
+    engine = PolicyEngine()
 
     with pytest.raises(PolicyDeniedError) as exc_unknown:
         enforce_policy(
             engine=engine,
-            user=policy_env["admin"],
+            user=sample_users["admin"],
             agent_name="Supervisor",
             tool_name="shell_exec",
             action_type="execute",
@@ -68,7 +37,7 @@ def test_deny_unknown_tool_role_and_department(policy_env):
     with pytest.raises(PolicyDeniedError) as exc_role:
         enforce_policy(
             engine=engine,
-            user=policy_env["operatore"],
+            user=sample_users["operatore"],
             agent_name="Contabilita",
             tool_name="invoice_create_or_update",
             action_type="create",
@@ -77,17 +46,17 @@ def test_deny_unknown_tool_role_and_department(policy_env):
         )
     assert exc_role.value.decision.matched_rule == "invoice_create_or_update:ROLE_CHECK"
 
-    assert _count_audit(db_file, "POLICY_DENY") == 2
+    assert _count_audit(isolated_db, "POLICY_DENY") == 2
 
 
-def test_fail_closed_on_engine_exception(policy_env):
+def test_fail_closed_on_engine_exception(isolated_db, sample_users):
     broken = MagicMock(spec=PolicyEngine)
     broken.evaluate.side_effect = RuntimeError("PDP crash")
 
     with pytest.raises(PolicyDeniedError) as exc:
         enforce_policy(
             engine=broken,
-            user=policy_env["operatore"],
+            user=sample_users["operatore"],
             agent_name="Supporto",
             tool_name="ticket_update",
             action_type="update",
@@ -96,16 +65,15 @@ def test_fail_closed_on_engine_exception(policy_env):
 
     assert exc.value.decision.autonomy_level == AutonomyLevel.DENY
     assert exc.value.decision.matched_rule == "FAIL_CLOSED_EVAL_ERROR"
-    assert _count_audit(policy_env["db_file"], "POLICY_DENY") == 1
+    assert _count_audit(isolated_db, "POLICY_DENY") == 1
 
 
-def test_dual_approval_escalation_and_audit(policy_env):
-    engine = policy_env["engine"]
-    db_file = policy_env["db_file"]
+def test_dual_approval_escalation_and_audit(isolated_db, sample_users):
+    engine = PolicyEngine()
 
     dec = enforce_policy(
         engine=engine,
-        user=policy_env["manager"],
+        user=sample_users["manager"],
         agent_name="Contabilita",
         tool_name="invoice_create_or_update",
         action_type="create",
@@ -115,4 +83,4 @@ def test_dual_approval_escalation_and_audit(policy_env):
     assert dec.allowed is True
     assert dec.autonomy_level == AutonomyLevel.DUAL_APPROVAL
     assert dec.risk_score == "ALTO"
-    assert _count_audit(db_file, "DUAL_APPROVAL_REQUIRED") == 1
+    assert _count_audit(isolated_db, "DUAL_APPROVAL_REQUIRED") == 1

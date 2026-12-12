@@ -1,181 +1,13 @@
-import { apiFetch, getToken, indicizzaKnowledgeBase } from './api.js';
-import { haTool } from './capabilities_ui.js';
+/**
+ * Meeting Minutes archive, HITL action queue, and text/file upload module.
+ */
+
+import { apiFetch } from './api.js';
+import { renderEmptyRow, renderMessage } from './dom.js';
+import { haTool } from './session.js';
 import { adminState, aggiornaKPI, handleAdminError } from './admin_state.js';
+import { costruisciFormModificaInline, costruisciFormRigeneraAI } from './minutes_action_forms.js';
 
-/* --- ARCHIVIO DOCUMENTI AZIENDALI (docs/) --- */
-export function renderDocumenti() {
-    const tbody = document.getElementById('tbody_documenti');
-    if (!tbody) return;
-    const q = (document.getElementById('filtro_documenti')?.value || '').trim().toLowerCase();
-    tbody.innerHTML = '';
-
-    const filtrati = adminState.documenti.filter(d => (d.nome || '').toLowerCase().includes(q));
-    if (!filtrati.length) {
-        tbody.innerHTML = '<tr><td colspan="4" class="table-empty">Nessun documento trovato nell\'archivio aziendale.</td></tr>';
-        return;
-    }
-
-    filtrati.forEach(d => {
-        const tr = document.createElement('tr');
-
-        const tdNome = document.createElement('td');
-        const strong = document.createElement('strong');
-        strong.textContent = d.nome;
-        tdNome.appendChild(strong);
-
-        const tdDim = document.createElement('td');
-        tdDim.textContent = `${d.dimensione_kb} KB`;
-
-        const tdSec = document.createElement('td');
-        const livello = (d.livello_riservatezza || 'INTERNO').toUpperCase();
-        const reparti = Array.isArray(d.reparti_autorizzati) && d.reparti_autorizzati.length
-            ? d.reparti_autorizzati.join(', ')
-            : 'Tutti';
-        const badgeCls = livello === 'CONFIDENZIALE'
-            ? 'badge-err'
-            : (livello === 'RISERVATO' ? 'badge-warn' : 'badge-ok');
-
-        const badge = document.createElement('span');
-        badge.className = `badge ${badgeCls}`;
-        badge.textContent = `🛡️ ${livello}`;
-
-        const subAcl = document.createElement('div');
-        subAcl.className = 'cell-sub';
-        subAcl.textContent = `Reparti: ${reparti}`;
-        tdSec.append(badge, subAcl);
-
-        const tdAz = document.createElement('td');
-        tdAz.className = 'action-group';
-
-        const bDown = document.createElement('button');
-        bDown.className = 'btn btn-sm';
-        bDown.textContent = 'Scarica';
-        bDown.onclick = async () => {
-            try {
-                const token = getToken() || '';
-                const res = await fetch(`/api/v1/amministrazione/documenti/${encodeURIComponent(d.nome)}/download`, {
-                    headers: token ? { Authorization: `Bearer ${token}` } : {}
-                });
-                if (res.status === 401) {
-                    handleAdminError(new Error('UNAUTHORIZED'));
-                    return;
-                }
-                if (!res.ok) {
-                    const err = await res.json().catch(() => ({}));
-                    throw new Error(err.detail || `Errore HTTP ${res.status}`);
-                }
-                const blob = await res.blob();
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = d.nome;
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-                URL.revokeObjectURL(url);
-            } catch (err) {
-                alert(`Errore download documento: ${err.message}`);
-            }
-        };
-        tdAz.appendChild(bDown);
-
-        if (haTool('elimina_record')) {
-            const bDel = document.createElement('button');
-            bDel.className = 'btn btn-danger btn-sm';
-            bDel.textContent = 'Elimina';
-            bDel.onclick = async () => {
-                if (!confirm(`Eliminare definitivamente "${d.nome}" dall'archivio aziendale?`)) return;
-                try {
-                    await apiFetch(`/api/v1/amministrazione/documenti/${encodeURIComponent(d.nome)}`, { method: 'DELETE' }, true);
-                    await caricaDocumenti();
-                } catch (err) {
-                    if (handleAdminError(err)) return;
-                    alert(`Errore eliminazione documento: ${err.message}`);
-                }
-            };
-            tdAz.appendChild(bDel);
-        }
-
-        tr.append(tdNome, tdDim, tdSec, tdAz);
-        tbody.appendChild(tr);
-    });
-}
-
-export async function caricaDocumenti() {
-    const tbody = document.getElementById('tbody_documenti');
-    if (!tbody) return;
-    try {
-        const res = await apiFetch('/api/v1/amministrazione/documenti', {}, true);
-        adminState.documenti = res.dati || [];
-        renderDocumenti();
-    } catch (err) {
-        if (handleAdminError(err)) return;
-        tbody.innerHTML = `<tr><td colspan="4" class="text-err">Errore caricamento documenti: ${err.message}</td></tr>`;
-    }
-}
-
-export async function caricaNuovoDocumento() {
-    const input = document.getElementById('doc_file_input');
-    const btn = document.getElementById('btn_upload_documento');
-    if (!input || !input.files.length) return alert('Seleziona un file PDF, DOCX, TXT, MD o CSV.');
-
-    const selLivello = document.getElementById('doc_acl_level');
-    const selReparto = document.getElementById('doc_acl_dept');
-
-    const formData = new FormData();
-    formData.append('file', input.files[0]);
-    formData.append('livello_riservatezza', selLivello?.value || 'INTERNO');
-    formData.append('reparti_autorizzati', selReparto?.value || 'Tutti');
-
-    btn.disabled = true;
-    btn.textContent = 'Verifica & Upload...';
-    try {
-        const token = getToken() || '';
-        const res = await fetch('/api/v1/amministrazione/documenti/upload', {
-            method: 'POST',
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
-            body: formData
-        });
-        if (res.status === 401) {
-            handleAdminError(new Error('UNAUTHORIZED'));
-            return;
-        }
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.detail || `Errore HTTP ${res.status}`);
-        input.value = '';
-        if (selLivello) selLivello.value = 'INTERNO';
-        if (selReparto) selReparto.value = 'Tutti';
-        await caricaDocumenti();
-    } catch (err) {
-        alert(`Upload rifiutato: ${err.message}`);
-    } finally {
-        btn.disabled = false;
-        btn.textContent = 'Carica & Verifica File';
-    }
-}
-
-export async function reindicizzaKnowledgeBase() {
-    const btn = document.getElementById('btn_reindex_kb');
-    if (btn) {
-        btn.disabled = true;
-        btn.textContent = 'Indicizzazione...';
-    }
-    try {
-        const res = await indicizzaKnowledgeBase();
-        alert(res.messaggio || 'Knowledge Base re-indicizzata con successo.');
-        await caricaDocumenti();
-    } catch (err) {
-        if (handleAdminError(err)) return;
-        alert(`Errore indicizzazione KB: ${err.message}`);
-    } finally {
-        if (btn) {
-            btn.disabled = false;
-            btn.textContent = '🔄 Re-indicizza KB';
-        }
-    }
-}
-
-/* --- VERBALI & HITL --- */
 export function cambiaSottoVistaVerbali(subId) {
     const sel = document.getElementById('verbali_subview_select');
     if (sel && sel.value !== subId) sel.value = subId;
@@ -188,7 +20,7 @@ export function renderArchivioVerbali() {
     const tbody = document.getElementById('tbody_archivio_verbali');
     if (!tbody) return;
     const q = (document.getElementById('filtro_verbali')?.value || '').trim().toLowerCase();
-    tbody.innerHTML = '';
+    tbody.replaceChildren();
 
     const filtrati = adminState.verbali.filter(v =>
         (v.titolo || '').toLowerCase().includes(q) ||
@@ -197,7 +29,7 @@ export function renderArchivioVerbali() {
     );
 
     if (!filtrati.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="table-empty">Nessun verbale in archivio.</td></tr>';
+        renderEmptyRow(tbody, 6, 'Nessun verbale in archivio.');
         return;
     }
 
@@ -283,7 +115,7 @@ export function renderArchivioVerbali() {
 export function renderAzioniVerbali(filtroVerbaleId = null) {
     const container = document.getElementById('lista_verbali');
     if (!container) return;
-    container.innerHTML = '';
+    container.replaceChildren();
 
     const filtroStato = document.getElementById('filtro_azioni_stato')?.value || 'ATTIVE';
     const filtroTipo = document.getElementById('filtro_azioni_tipo')?.value || 'TUTTI';
@@ -431,7 +263,7 @@ export function renderAzioniVerbali(filtroVerbaleId = null) {
                     editBox.classList.add('hidden');
                     regenBox.classList.toggle('hidden');
                     if (!regenBox.dataset.built) {
-                        costruisciFormRigeneraAI(regenBox, a);
+                        costruisciFormRigeneraAI(regenBox, a, caricaVerbali);
                         regenBox.dataset.built = '1';
                     }
                 };
@@ -443,7 +275,7 @@ export function renderAzioniVerbali(filtroVerbaleId = null) {
                     regenBox.classList.add('hidden');
                     editBox.classList.toggle('hidden');
                     if (!editBox.dataset.built) {
-                        costruisciFormModificaInline(editBox, a);
+                        costruisciFormModificaInline(editBox, a, caricaVerbali);
                         editBox.dataset.built = '1';
                     }
                 };
@@ -490,154 +322,8 @@ export async function caricaVerbali() {
         renderAzioniVerbali();
     } catch (err) {
         if (handleAdminError(err)) return;
-        container.innerHTML = `<p class="text-err">Errore caricamento verbali: ${err.message}</p>`;
+        renderMessage(container, `Errore caricamento verbali: ${err.message}`, 'text-err');
     }
-}
-
-function costruisciFormRigeneraAI(container, azione) {
-    container.innerHTML = '';
-    const lbl = document.createElement('label');
-    lbl.className = 'small-text text-muted';
-    lbl.textContent = 'Istruzioni per l\'AI (es. "Posticipa a domani alle 15:30", "Rendi il tono più formale"):';
-
-    const txt = document.createElement('textarea');
-    txt.rows = 2;
-    txt.placeholder = 'Scrivi come vuoi modificare o ricalcolare questa azione...';
-
-    const btn = document.createElement('button');
-    btn.className = 'btn btn-primary btn-sm btn-shrink';
-    btn.textContent = '✨ Rigenera Azione';
-    btn.onclick = async () => {
-        const note = txt.value.trim();
-        if (!note) return alert('Inserisci almeno un\'istruzione per l\'AI.');
-        btn.disabled = true;
-        btn.textContent = 'Rigenerazione...';
-        try {
-            await apiFetch(`/api/v1/amministrazione/verbali/azioni/${azione.id}/rigenera`, {
-                method: 'POST',
-                body: JSON.stringify({
-                    istruzioni_utente: note,
-                    payload: azione.payload || {},
-                }),
-            }, true);
-            await caricaVerbali();
-        } catch (err) {
-            if (handleAdminError(err)) return;
-            alert(`Errore rigenerazione AI: ${err.message}`);
-            btn.disabled = false;
-            btn.textContent = '✨ Rigenera Azione';
-        }
-    };
-
-    container.append(lbl, txt, btn);
-}
-
-function costruisciFormModificaInline(container, azione) {
-    const p = { ...(azione.payload || {}) };
-    container.innerHTML = '';
-
-    const creaCampo = (label, value, type = 'text') => {
-        const wrap = document.createElement('div');
-        wrap.className = 'field-group';
-        const lbl = document.createElement('label');
-        lbl.className = 'small-text text-muted';
-        lbl.textContent = label;
-        const el = type === 'textarea' ? document.createElement('textarea') : document.createElement('input');
-        if (type !== 'textarea') el.type = type;
-        else el.rows = 3;
-        el.value = value ?? '';
-        wrap.append(lbl, el);
-        container.appendChild(wrap);
-        return el;
-    };
-
-    let raccogli = () => ({ descrizione: azione.descrizione, payload: p });
-
-    if (azione.tipo === 'RIUNIONE') {
-        const inTitolo = creaCampo('Titolo riunione', p.titolo || '');
-        const inData = creaCampo('Data e ora', (p.data_ora_iso || '').slice(0, 16), 'datetime-local');
-        const inDurata = creaCampo('Durata (minuti)', p.durata_minuti || 60, 'number');
-        const inPart = creaCampo('Partecipanti (email separate da virgola)', (p.partecipanti_email || []).join(', '));
-
-        raccogli = () => {
-            const nuovaIso = inData.value ? `${inData.value}:00` : null;
-            const emails = inPart.value.split(',').map(s => s.trim()).filter(Boolean);
-            return {
-                descrizione: `${p.is_rischedulazione ? 'Rischedula' : 'Schedula'}: ${inTitolo.value.trim()} (${nuovaIso || 'data da definire'})`,
-                payload: {
-                    ...p,
-                    titolo: inTitolo.value.trim(),
-                    data_ora_iso: nuovaIso,
-                    durata_minuti: parseInt(inDurata.value, 10) || 60,
-                    partecipanti_email: emails,
-                }
-            };
-        };
-    } else if (azione.tipo === 'EMAIL') {
-        const inDest = creaCampo('Destinatario (email)', p.destinatario || '', 'email');
-        const inOgg = creaCampo('Oggetto email', p.oggetto || '');
-        const inCorpo = creaCampo('Testo email', p.corpo || azione.descrizione, 'textarea');
-
-        raccogli = () => ({
-            descrizione: `Invia email a ${inDest.value.trim() || '(mancante)'}: ${inOgg.value.trim()}`,
-            payload: {
-                ...p,
-                destinatario: inDest.value.trim(),
-                oggetto: inOgg.value.trim(),
-                corpo: inCorpo.value.trim(),
-            }
-        });
-    } else if (azione.tipo === 'TICKET') {
-        const inCliente = creaCampo('Email cliente', p.email_cliente || p.cliente || '', 'email');
-        const inProb = creaCampo('Descrizione problema', p.problema || azione.descrizione, 'textarea');
-        const inPrio = creaCampo('Priorità (BASSA, MEDIA, ALTA, CRITICA)', p.priorita || 'MEDIA');
-
-        raccogli = () => ({
-            descrizione: `Apri ticket per ${inCliente.value.trim()}: ${inProb.value.trim().slice(0, 70)}`,
-            payload: {
-                ...p,
-                email_cliente: inCliente.value.trim(),
-                problema: inProb.value.trim(),
-                priorita: inPrio.value.trim().toUpperCase() || 'MEDIA',
-            }
-        });
-    } else if (azione.tipo === 'FATTURA') {
-        const inImp = creaCampo('Importo (€)', p.importo ?? 0, 'number');
-        const inDesc = creaCampo('Causale / Descrizione', azione.descrizione);
-
-        raccogli = () => ({
-            descrizione: inDesc.value.trim(),
-            payload: {
-                ...p,
-                importo: parseFloat(inImp.value) || 0,
-                descrizione: inDesc.value.trim(),
-            }
-        });
-    } else {
-        const inDesc = creaCampo('Descrizione', azione.descrizione);
-        raccogli = () => ({
-            descrizione: inDesc.value.trim(),
-            payload: { ...p, descrizione: inDesc.value.trim() }
-        });
-    }
-
-    const btnSave = document.createElement('button');
-    btnSave.className = 'btn btn-primary btn-sm btn-shrink';
-    btnSave.textContent = 'Salva modifiche';
-    btnSave.onclick = async () => {
-        try {
-            const body = raccogli();
-            await apiFetch(`/api/v1/amministrazione/verbali/azioni/${azione.id}`, {
-                method: 'PUT',
-                body: JSON.stringify(body)
-            }, true);
-            await caricaVerbali();
-        } catch (err) {
-            if (handleAdminError(err)) return;
-            alert(`Errore salvataggio modifiche: ${err.message}`);
-        }
-    };
-    container.appendChild(btnSave);
 }
 
 async function gestisciAzioneVerbale(azioneObj, azione) {
@@ -659,7 +345,7 @@ async function gestisciAzioneVerbale(azioneObj, azione) {
     try {
         await apiFetch(`/api/v1/amministrazione/verbali/azioni/${azioneId}/${azione}`, {
             method: 'POST',
-            body: JSON.stringify(body)
+            body: JSON.stringify(body),
         }, true);
         await caricaVerbali();
         window.dispatchEvent(new CustomEvent('shq:refresh-after-hitl'));
@@ -680,7 +366,7 @@ export async function inviaVerbaleTesto() {
     try {
         await apiFetch('/api/v1/amministrazione/verbali/testo', {
             method: 'POST',
-            body: JSON.stringify({ testo })
+            body: JSON.stringify({ testo }),
         }, true);
         textarea.value = '';
         await caricaVerbali();
@@ -705,22 +391,15 @@ export async function caricaFileVerbale() {
     btn.disabled = true;
     btn.textContent = 'Caricamento...';
     try {
-        const token = getToken() || '';
-        const res = await fetch('/api/v1/amministrazione/verbali/upload', {
+        await apiFetch('/api/v1/amministrazione/verbali/upload', {
             method: 'POST',
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
-            body: formData
-        });
-        if (res.status === 401) {
-            handleAdminError(new Error('UNAUTHORIZED'));
-            return;
-        }
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || 'Errore upload');
+            body: formData,
+        }, true);
         input.value = '';
         await caricaVerbali();
         cambiaSottoVistaVerbali('sub_verbali_coda');
     } catch (err) {
+        if (handleAdminError(err)) return;
         alert(`Errore caricamento file: ${err.message}`);
     } finally {
         btn.disabled = false;

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+import logging
+from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 
-from src.core.database import registra_evento_sicurezza
+from src.core.db import registra_evento_sicurezza
 from src.core.llm_router import genera_risposta_llm
-from src.core.schema import DecisioneSupervisore
-from src.core.security_guard import analizza_sicurezza_testo, ispeziona_output_dlp
+from src.core.security import analizza_sicurezza_testo, ispeziona_output_dlp
 from src.core.state import PraticaUfficioState
 from src.tools.email_tools import invia_email
+
+logger = logging.getLogger(__name__)
 
 REPARTI_COLLABORATIVI_VALIDI = {
     "AMMINISTRAZIONE",
@@ -19,14 +22,35 @@ REPARTI_COLLABORATIVI_VALIDI = {
 }
 
 
+class DecisioneSupervisore(BaseModel):
+    """Validated primary routing decision produced by the supervisor LLM."""
+
+    ragionamento: str = Field(
+        description="Spiega passo passo perché stai prendendo questa decisione."
+    )
+    prossimo_reparto: Literal["AMMINISTRAZIONE", "COMMERCIALE", "ASSISTENZA", "AGENDA", "SEGRETERIA_RISPONDE"] = Field(
+        description=(
+            "A quale reparto assegnare la pratica. "
+            "Se è solo per fissare un appuntamento usa 'AGENDA'. "
+            "Se è una richiesta di informazioni generiche usa 'SEGRETERIA_RISPONDE'."
+        )
+    )
+    motivo_assegnazione: str = Field(
+        description="Istruzioni chiare e dirette per il reparto scelto (Cosa devono fare?)."
+    )
+    dati_estratti: dict[str, Any] = Field(
+        description="Estrai i dati chiave in formato JSON (es. importo fattura, date richieste, articoli)."
+    )
+
+
 class PianoCollaborativoSupervisore(BaseModel):
-    """Schema esteso retrocompatibile con DecisioneSupervisore per gestire più reparti in sequenza."""
+    """Extended schema backward-compatible with DecisioneSupervisore for multi-department routing."""
 
     ragionamento: str = Field(default="")
     prossimo_reparto: str
     reparti_coinvolti: list[str] = Field(default_factory=list)
     motivo_assegnazione: str = Field(default="")
-    dati_estratti: dict = Field(default_factory=dict)
+    dati_estratti: dict[str, Any] = Field(default_factory=dict)
 
 
 def _normalizza_piano_reparti(
@@ -71,7 +95,7 @@ def nodo_segreteria_smistamento(state: PraticaUfficioState) -> dict:
     """Fase 1: La Segreteria valida la sicurezza, pianifica i reparti da coinvolgere e avvia il primo step."""
     mittente = state.get("mittente", "Sconosciuto")
     email_ingresso = state.get("email_in_ingresso", "")
-    print(f"\n👩‍💼 [SEGRETERIA - PIANIFICAZIONE COLLABORATIVA] Analisi della mail di {mittente} in corso...")
+    logger.info("[SUPERVISOR] Collaborative triage started for sender=%s", mittente)
 
     check_sec = analizza_sicurezza_testo(
         email_ingresso,
@@ -150,9 +174,13 @@ def nodo_segreteria_smistamento(state: PraticaUfficioState) -> dict:
         primo_reparto = piano_ordinato[0]
         coda_rimanente = piano_ordinato[1:]
 
-        print(f"   -> Ragionamento: {decisione_base.ragionamento}")
-        print(f"   -> Piano Collaborativo: {piano_ordinato} (primo: {primo_reparto}, coda: {coda_rimanente})")
-        print(f"   -> Dati Estratti: {decisione_base.dati_estratti}")
+        logger.info(
+            "[SUPERVISOR] Plan=%s (first=%s, remaining=%s) | reasoning=%s",
+            piano_ordinato,
+            primo_reparto,
+            coda_rimanente,
+            decisione_base.ragionamento,
+        )
 
         return {
             "prossimo_reparto": primo_reparto,
@@ -164,8 +192,8 @@ def nodo_segreteria_smistamento(state: PraticaUfficioState) -> dict:
             "status_pratica": "IN_LAVORAZIONE",
         }
 
-    except ValidationError as e:
-        print(f"   -> [⚠️ ERRORE VALIDAZIONE PYDANTIC] Output non conforme: {e}")
+    except ValidationError as exc:
+        logger.warning("[SUPERVISOR] Pydantic validation error on triage output: %s", exc)
         return {
             "prossimo_reparto": "SEGRETERIA_RISPONDE",
             "reparto_corrente": "SEGRETERIA_RISPONDE",
@@ -192,7 +220,7 @@ def nodo_segreteria_coordinamento(state: PraticaUfficioState) -> dict:
     if coda:
         prossimo = coda[0]
         rimanenti = coda[1:]
-        print(f"\n🔄 [SUPERVISOR - HANDOFF] Contributo di '{reparto_appena_finito}' salvato. Passo a '{prossimo}'...")
+        logger.info("[SUPERVISOR] Handoff from '%s' to '%s'", reparto_appena_finito, prossimo)
         return {
             "contributi_reparti": contributi,
             "esito_reparto": "",
@@ -202,7 +230,7 @@ def nodo_segreteria_coordinamento(state: PraticaUfficioState) -> dict:
             "status_pratica": "IN_LAVORAZIONE",
         }
 
-    print(f"\n✅ [SUPERVISOR - HANDOFF] Tutti i reparti hanno completato ({len(contributi)} contributi raccolti).")
+    logger.info("[SUPERVISOR] All departments completed (%d contributions collected)", len(contributi))
     return {
         "contributi_reparti": contributi,
         "prossimo_reparto": "RISPOSTA_FINALE",
@@ -214,7 +242,7 @@ def nodo_segreteria_coordinamento(state: PraticaUfficioState) -> dict:
 
 def nodo_segreteria_risposta(state: PraticaUfficioState) -> dict:
     """Fase 2: La Segreteria sintetizza tutti i contributi dei reparti, applica DLP e risponde al cliente."""
-    print("\n👩‍💼 [SEGRETERIA - RISPOSTA FINALE] Sintesi collaborativa e controllo DLP in corso...")
+    logger.info("[SUPERVISOR] Synthesizing final response and running DLP check")
 
     mittente = state.get("mittente", "Sconosciuto")
     if state.get("status_pratica") == "BLOCCATA_SICUREZZA":
@@ -263,10 +291,10 @@ def nodo_segreteria_risposta(state: PraticaUfficioState) -> dict:
     dlp = ispeziona_output_dlp(testo_mail_grezzo, destinatario=mittente)
     testo_mail = dlp["testo_redatto"]
     if not dlp.get("sicuro", True):
-        print(f"🛡️ [SUPERVISOR DLP - REDATTO] Violazioni bloccate verso {mittente}: {dlp.get('violazioni')}")
+        logger.warning("[SUPERVISOR DLP] Redacted violations toward %s: %s", mittente, dlp.get("violazioni"))
 
     if state.get("invia_email_finale", True):
-        print(f"   -> Contatto API Gmail per inviare a: {mittente}...")
+        logger.info("[SUPERVISOR] Sending final email via Gmail API to %s", mittente)
         try:
             motivo_pulito = (
                 str(state.get("motivo_assegnazione", "Aggiornamento"))
@@ -276,11 +304,11 @@ def nodo_segreteria_risposta(state: PraticaUfficioState) -> dict:
             )
             oggetto_mail = f"Risposta alla sua richiesta: {motivo_pulito[:80]}"
             esito_email = invia_email(destinatario=mittente, oggetto=oggetto_mail, corpo=testo_mail)
-            print(f"   -> Esito Gmail: {esito_email}")
-        except Exception as e:
-            print(f"   ❌ Errore API Gmail: {e}")
+            logger.info("[SUPERVISOR] Gmail outcome: %s", esito_email)
+        except Exception as exc:
+            logger.error("[SUPERVISOR] Gmail API error: %s", exc)
     else:
-        print("   ℹ️ Invio Gmail saltato (invia_email_finale è False: gestito da un altro agente).")
+        logger.debug("[SUPERVISOR] Skipping Gmail send (invia_email_finale=False)")
 
     if state.get("traccia_blackboard") is not False:
         try:

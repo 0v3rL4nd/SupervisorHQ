@@ -1,32 +1,29 @@
+"""Catalog pricing, deterministic quote calculation, and license key generation tools."""
+
 from __future__ import annotations
 
-from pathlib import Path
+from datetime import datetime
 import re
 import secrets
-import sqlite3
 
 from src.core.auth import CurrentUser
-from src.core.database import registra_evento_sicurezza
-from src.core.policy_engine import AutonomyLevel, PolicyEngine, PolicyRequest
-from src.core.policy_pep import execute_with_policy
-from src.core.security_guard import ispeziona_output_dlp
+from src.core.db import ottieni_tutte_le_soluzioni
+from src.tools._policy import run_protected_tool
 
-DB_PATH = Path(__file__).resolve().parents[2] / "supervisorhq.db"
 ALIQUOTA_IVA = 0.22
-_SALES_POLICY = PolicyEngine()
 
 
 def ottieni_catalogo_soluzioni() -> list[dict]:
-    """Legge tutte le soluzioni attive dalla tabella 'soluzioni' di supervisorhq.db."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
-        rows = conn.execute(
-            "SELECT id, titolo, descrizione, prezzo FROM soluzioni ORDER BY id ASC"
-        ).fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+    """Read active catalog solutions from the unified SQLite database."""
+    return [
+        {
+            "id": row["id"],
+            "titolo": row["titolo"],
+            "descrizione": row["descrizione"],
+            "prezzo": row["prezzo"],
+        }
+        for row in ottieni_tutte_le_soluzioni()
+    ]
 
 
 def _estrai_prezzo_numerico(prezzo_str: str) -> float | None:
@@ -103,12 +100,13 @@ def calcola_preventivo(nome_soluzione: str, quantita: int = 1) -> dict:
 
 
 def genera_codici_licenza(quantita: int) -> list[str]:
-    """Genera codici di attivazione univoci per l'ordine confermato."""
+    """Generate unique activation license keys using the current year."""
+    anno = datetime.now().year
     codici = []
     for _ in range(max(1, int(quantita))):
         blocco1 = secrets.token_hex(2).upper()
         blocco2 = secrets.token_hex(2).upper()
-        codici.append(f"SHQ-2026-{blocco1}-{blocco2}")
+        codici.append(f"SHQ-{anno}-{blocco1}-{blocco2}")
     return codici
 
 
@@ -119,20 +117,7 @@ def calcola_preventivo_protetto(
     user: CurrentUser,
     agent_name: str = "Commerciale",
 ) -> dict:
-    params = {"nome_soluzione": nome_soluzione, "quantita": quantita}
-    dec = _SALES_POLICY.evaluate(
-        PolicyRequest(
-            user=user,
-            agent_name=agent_name,
-            tool_name="docs_read",
-            action_type="read",
-            params=params,
-            delegation_chain=[agent_name],
-        )
-    )
-    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else False
-    return execute_with_policy(
-        engine=_SALES_POLICY,
+    return run_protected_tool(
         user=user,
         agent_name=agent_name,
         tool_name="docs_read",
@@ -141,10 +126,8 @@ def calcola_preventivo_protetto(
             nome_soluzione=kw["nome_soluzione"],
             quantita=kw.get("quantita", 1),
         ),
-        params=params,
-        approved=eff_approved,
-        log_fn=registra_evento_sicurezza,
-        dlp_fn=ispeziona_output_dlp,
+        params={"nome_soluzione": nome_soluzione, "quantita": quantita},
+        approved=False,
     )
 
 
@@ -155,27 +138,12 @@ def genera_codici_licenza_protetta(
     agent_name: str = "Commerciale",
     approved: bool = False,
 ) -> list[str]:
-    params = {"quantita": quantita}
-    dec = _SALES_POLICY.evaluate(
-        PolicyRequest(
-            user=user,
-            agent_name=agent_name,
-            tool_name="docs_write",
-            action_type="create",
-            params=params,
-            delegation_chain=[agent_name],
-        )
-    )
-    eff_approved = True if dec.autonomy_level == AutonomyLevel.AUTO_EXECUTE else approved
-    return execute_with_policy(
-        engine=_SALES_POLICY,
+    return run_protected_tool(
         user=user,
         agent_name=agent_name,
         tool_name="docs_write",
         action_type="create",
         tool_fn=lambda **kw: genera_codici_licenza(quantita=kw["quantita"]),
-        params=params,
-        approved=eff_approved,
-        log_fn=registra_evento_sicurezza,
-        dlp_fn=ispeziona_output_dlp,
+        params={"quantita": quantita},
+        approved=approved,
     )
