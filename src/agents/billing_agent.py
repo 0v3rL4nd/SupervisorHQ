@@ -37,11 +37,11 @@ class AzioneAmministrazione(BaseModel):
         "DATI_BONIFICO",
         "CHIARIMENTO",
     ] = Field(description="Tipo di operazione amministrativa richiesta.")
-    direzione: Literal["USCITA", "ENTRATA"] = Field(
-        default="USCITA",
+    direzione: Literal["ATTIVA", "PASSIVA"] = Field(
+        default="ATTIVA",
         description=(
-            "'USCITA' per fattura attiva emessa verso un cliente/richiedente; "
-            "'ENTRATA' per fattura passiva/acquisto ricevuta da un fornitore o richiedente."
+            "'ATTIVA' per fattura attiva / ricavo / entrata di cassa emessa verso un cliente; "
+            "'PASSIVA' per fattura passiva / costo / uscita di cassa ricevuta da un fornitore."
         ),
     )
     email_cliente: Optional[str] = Field(
@@ -127,10 +127,11 @@ def _dispatch_billing_action(
         if not inv:
             return f"NON TROVATA: La fattura '{cmd.numero_fattura}' non è presente nel registro contabile."
         req_rif = inv.get("email_cliente") or inv.get("creato_da") or "n/d"
-        dir_rif = inv.get("direzione") or "USCITA"
+        dir_rif = inv.get("direzione") or "ATTIVA"
+        etichetta = "ATTIVA (Entrata +)" if dir_rif == "ATTIVA" else "PASSIVA (Uscita -)"
         return (
-            f"DETTAGLIO FATTURA: {inv['numero_fattura']} | Direzione: {dir_rif} | "
-            f"Richiedente: {req_rif} | Importo: € {float(inv['importo']):.2f} | Stato: {inv['stato']}."
+            f"DETTAGLIO FATTURA: {inv['numero_fattura']} | Tipo: {etichetta} | "
+            f"Controparte: {req_rif} | Importo: € {float(inv['importo']):.2f} | Stato: {inv['stato']}."
         )
 
     if cmd.azione == "ELENCO_DA_PAGARE":
@@ -147,13 +148,13 @@ def _dispatch_billing_action(
             dlp_fn=ispeziona_output_dlp,
         )
         if not aperte:
-            return f"TUTTO SALDATO: Non risultano fatture ({cmd.direzione}) da pagare nel registro."
+            return f"TUTTO SALDATO: Non risultano fatture ({cmd.direzione}) aperte nel registro."
         righe = "\n".join(
-            f"- {f['numero_fattura']} [{f.get('direzione') or 'USCITA'} | Richiedente: {f.get('email_cliente') or f.get('creato_da') or 'n/d'}]: € {float(f['importo']):.2f}"
+            f"- {f['numero_fattura']} [{f.get('direzione') or 'ATTIVA'} | Controparte: {f.get('email_cliente') or f.get('creato_da') or 'n/d'}]: € {float(f['importo']):.2f}"
             for f in aperte
         )
         tot = sum(float(f["importo"]) for f in aperte)
-        return f"FATTURE {cmd.direzione} DA PAGARE:\n{righe}\nTotale residuo: € {tot:.2f}"
+        return f"FATTURE {cmd.direzione} APERTE:\n{righe}\nTotale residuo: € {tot:.2f}"
 
     if cmd.azione == "EMETTI_FATTURA":
         if not cmd.importo or cmd.importo <= 0:
@@ -182,16 +183,16 @@ def _dispatch_billing_action(
             log_fn=registra_evento_sicurezza,
             dlp_fn=ispeziona_output_dlp,
         )
-        if nuova["direzione"] == "USCITA":
+        if nuova["direzione"] == "ATTIVA":
             coords = ottieni_dati_bonifico(nuova["numero_fattura"])
             return (
-                f"FATTURA EMESSA (USCITA): {nuova['numero_fattura']} per € {nuova['importo']:.2f} "
-                f"(Stato: {nuova['stato']} | Richiedente: {nuova['email_cliente']}).\n"
+                f"FATTURA ATTIVA EMESSA (Entrata +): {nuova['numero_fattura']} per € {nuova['importo']:.2f} "
+                f"(Stato: {nuova['stato']} | Cliente: {nuova['email_cliente']}).\n"
                 f"Coordinate per il saldo:\n{coords}"
             )
         return (
-            f"FATTURA REGISTRATA (ENTRATA/PASSIVA): {nuova['numero_fattura']} per € {nuova['importo']:.2f} "
-            f"(Stato: {nuova['stato']} | Richiedente: {nuova['email_cliente']} | Scadenza: {nuova['data_scadenza']})."
+            f"FATTURA PASSIVA REGISTRATA (Uscita -): {nuova['numero_fattura']} per € {nuova['importo']:.2f} "
+            f"(Stato: {nuova['stato']} | Fornitore: {nuova['email_cliente']} | Scadenza: {nuova['data_scadenza']})."
         )
 
     if cmd.azione == "REGISTRA_PAGAMENTO":
@@ -231,8 +232,8 @@ def nodo_amministrazione(state: PraticaUfficioState) -> dict:
         "- Usa 'STATO_FATTURA' se viene chiesta informazioni su una fattura specifica (serve numero_fattura).\n"
         "- Usa 'ELENCO_DA_PAGARE' se vengono chieste quali fatture sono ancora aperte o da saldare.\n"
         "- Usa 'EMETTI_FATTURA' se viene chiesto di emettere o registrare una fattura per un importo specifico.\n"
-        "  * Imposta direzione='USCITA' per fattura attiva emessa verso un cliente.\n"
-        "  * Imposta direzione='ENTRATA' per fattura passiva / acquisto / costo da fornitore.\n"
+        "  * Imposta direzione='ATTIVA' per fattura attiva / ricavo / entrata di cassa verso un cliente.\n"
+        "  * Imposta direzione='PASSIVA' per fattura passiva / spesa / uscita di cassa da fornitore.\n"
         "- Usa 'REGISTRA_PAGAMENTO' se viene comunicato un pagamento/incasso indicando numero e importo.\n"
         "- Usa 'DATI_BONIFICO' se vengono chiesti IBAN, Partita IVA, Codice SDI o coordinate per pagare.\n"
         "- Usa 'CHIARIMENTO' se mancano dati essenziali (NON inventare mai numeri di fattura o importi).\n\n"

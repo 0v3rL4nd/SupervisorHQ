@@ -252,7 +252,7 @@ def _registra_proposta_hitl(
     if mittente_cliente and "email_cliente" not in payload:
         payload["email_cliente"] = mittente_cliente
     if tipo_norm == "FATTURA" and "direzione" not in payload:
-        payload["direzione"] = "USCITA"
+        payload["direzione"] = "ATTIVA"
 
     descrizione = (proposta.descrizione or f"Azione {tipo_norm} proposta da chat").strip()
     agente_comp = _MAPPA_TIPO_AGENTE.get(tipo_norm, "AGENTE_OPERATIVO")
@@ -451,7 +451,8 @@ def stream_chat_dipendente(
         )
         fatture_txt = (
             "\n".join(
-                f"- {f['numero_fattura']} [{f.get('direzione', 'USCITA')}] € {f['importo']} ({f['stato']}) · {f.get('email_cliente') or '-'}"
+                f"- {f['numero_fattura']} [{f.get('direzione', 'ATTIVA')} / {f.get('flusso_cassa', 'ENTRATA')}] "
+                f"€ {f['importo']} ({f['stato']}) · {f.get('email_cliente') or '-'}"
                 for f in ottieni_tutte_le_fatture()[:10]
             )
             if (user.is_admin or user.ha_reparto("Amministrazione") or user.ha_reparto("Contabilità"))

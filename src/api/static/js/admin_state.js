@@ -1,5 +1,5 @@
 /**
- * Admin in-memory domain state, KPI updates, capability module checks, and error handling.
+ * Admin in-memory domain state, KPI & Balance updates, capability module checks, and error handling.
  */
 
 import { el } from './dom.js';
@@ -8,6 +8,7 @@ import { haModulo, notifySessionExpired } from './session.js';
 export const adminState = {
     ticket: [],
     fatture: [],
+    bilancio: null,
     verbali: [],
     documenti: [],
 };
@@ -15,6 +16,7 @@ export const adminState = {
 export function pulisciStatoAdminInMemoria() {
     adminState.ticket = [];
     adminState.fatture = [];
+    adminState.bilancio = null;
     adminState.verbali = [];
     adminState.documenti = [];
 }
@@ -37,6 +39,73 @@ export function handleAdminError(err, fallbackFn = null) {
 
 export function isModuloAbilitato(modName) {
     return haModulo(modName);
+}
+
+export function formatEuro(val, { signed = false } = {}) {
+    const num = Number(val || 0);
+    const absStr = Math.abs(num).toLocaleString('it-IT', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+    });
+    if (signed) {
+        if (num > 0) return `+ € ${absStr}`;
+        if (num < 0) return `− € ${absStr}`;
+    } else if (num < 0) {
+        return `− € ${absStr}`;
+    }
+    return `€ ${absStr}`;
+}
+
+function calcolaBilancioLocale(fatture = []) {
+    let entrateInc = 0;
+    let entrateAp = 0;
+    let uscitePag = 0;
+    let usciteAp = 0;
+    let nAttPag = 0;
+    let nAttAp = 0;
+    let nPasPag = 0;
+    let nPasAp = 0;
+
+    fatture.forEach((f) => {
+        const imp = Number(f.importo || 0);
+        const pagata = (f.stato || '').toUpperCase() === 'PAGATA';
+        const dir = (f.direzione || 'ATTIVA').toUpperCase();
+        const isAttiva = dir === 'ATTIVA' || dir === 'ENTRATA';
+
+        if (isAttiva) {
+            if (pagata) {
+                entrateInc += imp;
+                nAttPag += 1;
+            } else {
+                entrateAp += imp;
+                nAttAp += 1;
+            }
+        } else if (pagata) {
+            uscitePag += imp;
+            nPasPag += 1;
+        } else {
+            usciteAp += imp;
+            nPasAp += 1;
+        }
+    });
+
+    const entrateTot = entrateInc + entrateAp;
+    const usciteTot = uscitePag + usciteAp;
+    return {
+        entrate_incassate: entrateInc,
+        entrate_da_incassare: entrateAp,
+        entrate_totali: entrateTot,
+        uscite_pagate: uscitePag,
+        uscite_da_pagare: usciteAp,
+        uscite_totali: usciteTot,
+        saldo_cassa_netto: entrateInc - uscitePag,
+        saldo_previsionale: entrateTot - usciteTot,
+        tasso_incasso_pct: entrateTot > 0 ? Math.round((entrateInc / entrateTot) * 100) : 0,
+        n_attive_pagate: nAttPag,
+        n_attive_aperte: nAttAp,
+        n_passive_pagate: nPasPag,
+        n_passive_aperte: nPasAp,
+    };
 }
 
 export function aggiornaKPI() {
@@ -74,30 +143,79 @@ export function aggiornaKPI() {
         }
     }
 
-    // 2. Invoices + Cash-flow Progress Bar
-    const daPagare = adminState.fatture.filter(f => (f.stato || '').toUpperCase() !== 'PAGATA');
-    const pagate = adminState.fatture.filter(f => (f.stato || '').toUpperCase() === 'PAGATA');
-    const residuo = daPagare.reduce((acc, f) => acc + Number(f.importo || 0), 0);
-    const incassato = pagate.reduce((acc, f) => acc + Number(f.importo || 0), 0);
-    const totImporto = residuo + incassato;
-    const pct = totImporto > 0 ? Math.round((incassato / totImporto) * 100) : 0;
+    // 2. Balance & Cash Flow (Entrate Attive vs Uscite Passive)
+    const bil = adminState.bilancio || calcolaBilancioLocale(adminState.fatture);
+    const saldoNetto = Number(bil.saldo_cassa_netto || 0);
+    const saldoPrev = Number(bil.saldo_previsionale || 0);
+    const entrateInc = Number(bil.entrate_incassate || 0);
+    const entrateAp = Number(bil.entrate_da_incassare || 0);
+    const uscitePag = Number(bil.uscite_pagate || 0);
+    const usciteAp = Number(bil.uscite_da_pagare || 0);
+    const nAperte = Number(bil.n_attive_aperte || 0) + Number(bil.n_passive_aperte || 0);
+    const pctIncasso = Number(bil.tasso_incasso_pct || 0);
 
-    const elRes = document.getElementById('kpi_fatture_residuo');
-    const elInc = document.getElementById('kpi_totale_incassato');
-    const elPag = document.getElementById('kpi_fatture_pagate');
+    // Bento KPI card
+    const elSaldo = document.getElementById('kpi_totale_incassato');
     const elPct = document.getElementById('kpi_fatture_pct');
-    const elBar = document.getElementById('bar_fatture_incasso');
-    if (elInc) elInc.textContent = `€ ${incassato.toFixed(2)}`;
-    if (elPag) elPag.textContent = `${pagate.length} saldate`;
+    const elBarIn = document.getElementById('bar_fatture_incasso');
+    const elBarOut = document.getElementById('bar_fatture_uscite');
+    const elPag = document.getElementById('kpi_fatture_pagate');
+    const elRes = document.getElementById('kpi_fatture_residuo');
+
+    if (elSaldo) {
+        elSaldo.textContent = formatEuro(saldoNetto, { signed: true });
+        elSaldo.className = `kpi-value ${saldoNetto >= 0 ? 'ok' : 'err'}`;
+    }
+    if (elPct) {
+        elPct.textContent = `Incassi ${pctIncasso}%`;
+        elPct.className = `badge ${saldoNetto >= 0 ? 'badge-ok' : 'badge-err'}`;
+    }
+
+    const totFlussiRealizzati = entrateInc + uscitePag;
+    const pIn = totFlussiRealizzati > 0 ? Math.round((entrateInc / totFlussiRealizzati) * 100) : 0;
+    const pOut = totFlussiRealizzati > 0 ? 100 - pIn : 0;
+    if (elBarIn) elBarIn.style.width = `${pIn}%`;
+    if (elBarOut) elBarOut.style.width = `${pOut}%`;
+
+    if (elPag) {
+        elPag.textContent = `▲ ${formatEuro(entrateInc, { signed: entrateInc > 0 })}`;
+    }
     if (elRes) {
         elRes.replaceChildren(
-            document.createTextNode(`€ ${residuo.toFixed(2)} residui (`),
-            el('strong', { id: 'kpi_fatture_aperte', textContent: daPagare.length }),
-            document.createTextNode(')')
+            document.createTextNode(`▼ ${uscitePag > 0 ? '− ' : ''}${formatEuro(uscitePag)} (`),
+            el('strong', { id: 'kpi_fatture_aperte', textContent: nAperte }),
+            document.createTextNode(' aperte)')
         );
     }
-    if (elPct) elPct.textContent = `${pct}%`;
-    if (elBar) elBar.style.width = `${pct}%`;
+
+    // Dedicated 4-card Balance section inside #tab_fatture
+    const elBilIn = document.getElementById('bil_entrate_incassate');
+    const elBilInAp = document.getElementById('bil_entrate_aperte');
+    const elBilOut = document.getElementById('bil_uscite_pagate');
+    const elBilOutAp = document.getElementById('bil_uscite_aperte');
+    const elBilNet = document.getElementById('bil_saldo_netto');
+    const elBilPrev = document.getElementById('bil_saldo_prev');
+    const elBilPrevSub = document.getElementById('bil_prev_sub');
+
+    if (elBilIn) elBilIn.textContent = `+ ${formatEuro(entrateInc)}`;
+    if (elBilInAp) {
+        elBilInAp.textContent = `Da incassare: ${formatEuro(entrateAp)} (${bil.n_attive_aperte || 0} crediti)`;
+    }
+    if (elBilOut) elBilOut.textContent = `− ${formatEuro(uscitePag)}`;
+    if (elBilOutAp) {
+        elBilOutAp.textContent = `Da pagare: ${formatEuro(usciteAp)} (${bil.n_passive_aperte || 0} debiti)`;
+    }
+    if (elBilNet) {
+        elBilNet.textContent = formatEuro(saldoNetto, { signed: true });
+        elBilNet.className = `bilancio-value ${saldoNetto >= 0 ? 'text-ok' : 'text-err'}`;
+    }
+    if (elBilPrev) {
+        elBilPrev.textContent = formatEuro(saldoPrev, { signed: true });
+        elBilPrev.className = `bilancio-value ${saldoPrev >= 0 ? 'text-ok' : 'text-err'}`;
+    }
+    if (elBilPrevSub) {
+        elBilPrevSub.textContent = `Entrate tot. ${formatEuro(bil.entrate_totali)} − Uscite tot. ${formatEuro(bil.uscite_totali)}`;
+    }
 
     // 3. Pending HITL Queue
     const pendingHitl = adminState.verbali.reduce(

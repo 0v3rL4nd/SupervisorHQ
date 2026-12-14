@@ -299,22 +299,23 @@
                     </div>
                 </div>
 
-                <!-- WIDGET FLUSSO DI CASSA + BARRA PROGRESSO -->
-                <div class="bento-card bento-clickable" data-module="fatture" data-jump-tab="tab_fatture" title="Vai al Registro Contabile">
+                <!-- WIDGET BILANCIO & FLUSSO DI CASSA -->
+                <div class="bento-card bento-clickable" data-module="fatture" data-jump-tab="tab_fatture" title="Vai al Bilancio e Registro Fatture">
                     <div class="bento-top">
-                        <span class="kpi-label">Flusso di Cassa</span>
+                        <span class="kpi-label">Bilancio Netto Cassa</span>
                         <span class="bento-icon" aria-hidden="true">💶</span>
                     </div>
                     <div class="cash-row">
-                        <span id="kpi_totale_incassato" class="kpi-value ok">€ 0.00</span>
-                        <span id="kpi_fatture_pct" class="badge badge-ok">0%</span>
+                        <span id="kpi_totale_incassato" class="kpi-value ok">€ 0,00</span>
+                        <span id="kpi_fatture_pct" class="badge badge-ok">Incassi 0%</span>
                     </div>
-                    <div class="progress-track">
-                        <div id="bar_fatture_incasso" class="progress-fill" style="width: 0%;"></div>
+                    <div class="progress-track progress-track-dual" title="Rapporto Entrate incassate vs Uscite pagate">
+                        <div id="bar_fatture_incasso" class="progress-fill" style="width: 50%;"></div>
+                        <div id="bar_fatture_uscite" class="progress-fill-err" style="width: 0%;"></div>
                     </div>
                     <div class="bento-top small-text text-muted">
-                        <span id="kpi_fatture_pagate">0 saldate</span>
-                        <span id="kpi_fatture_residuo">€ 0.00 residui (<strong id="kpi_fatture_aperte">0</strong>)</span>
+                        <span id="kpi_fatture_pagate" class="text-ok">▲ +€ 0,00</span>
+                        <span id="kpi_fatture_residuo" class="text-err">▼ −€ 0,00 (<strong id="kpi_fatture_aperte">0</strong> aperte)</span>
                     </div>
                 </div>
 
@@ -407,35 +408,73 @@
                 </div>
             </div>
 
-            <!-- TAB FATTURE -->
+            <!-- TAB FATTURE & BILANCIO -->
             <div id="tab_fatture" class="card admin-panel hidden" data-module="fatture">
                 <div class="card-header">
-                    <h2>Registro Contabile</h2>
+                    <div>
+                        <h2>Bilancio & Registro Fatture</h2>
+                        <span class="text-muted small-text">Entrate da fatture attive (clienti, +) e uscite da fatture passive (fornitori, −)</span>
+                    </div>
                     <div class="toolbar-inline">
-                        <select id="filtro_fatture_direzione" class="input-compact" aria-label="Filtra direzione fatture">
-                            <option value="TUTTE">Tutte (Entrata + Uscita)</option>
-                            <option value="USCITA">Uscita (Attive / Clienti)</option>
-                            <option value="ENTRATA">Entrata (Passive / Fornitori)</option>
+                        <select id="filtro_fatture_direzione" class="input-compact" aria-label="Filtra per tipo fattura">
+                            <option value="TUTTE">Tutte (Entrate + Uscite)</option>
+                            <option value="ATTIVA">▲ Entrate · Fatture Attive (Clienti)</option>
+                            <option value="PASSIVA">▼ Uscite · Fatture Passive (Fornitori)</option>
                         </select>
-                        <div class="toolbar-inline" data-tool="emetti_fattura">
-                            <select id="nuova_fattura_direzione" class="input-compact" aria-label="Direzione nuova fattura">
-                                <option value="USCITA">Uscita (Attiva)</option>
-                                <option value="ENTRATA">Entrata (Passiva)</option>
-                            </select>
-                            <input type="text" id="nuova_fattura_richiedente" placeholder="Richiedente / Email" class="input-compact">
-                            <input type="text" id="nuova_fattura_desc" placeholder="Descrizione / Causale" class="input-compact">
-                            <input type="number" id="nuova_fattura_importo" step="0.01" min="0" placeholder="Importo €" class="input-compact input-short">
-                            <button id="btn_crea_fattura" class="btn btn-primary btn-sm" type="button">+ Registra</button>
-                        </div>
+                        <select id="filtro_fatture_stato" class="select-compact" aria-label="Filtra per stato pagamento">
+                            <option value="TUTTI">Tutti gli stati</option>
+                            <option value="DA_PAGARE">Aperte (Da incassare / pagare)</option>
+                            <option value="PAGATA">Saldate / Incassate</option>
+                        </select>
                     </div>
                 </div>
+
+                <!-- RIEPILOGO BILANCIO AZIENDALE -->
+                <div id="bilancio_summary_grid" class="bilancio-grid spacing-bottom-md">
+                    <div class="bilancio-card bilancio-in">
+                        <span class="kpi-label">▲ Entrate Incassate (Attive)</span>
+                        <strong id="bil_entrate_incassate" class="bilancio-value text-ok">+ € 0,00</strong>
+                        <span id="bil_entrate_aperte" class="small-text text-muted">Da incassare: € 0,00 (0 crediti)</span>
+                    </div>
+                    <div class="bilancio-card bilancio-out">
+                        <span class="kpi-label">▼ Uscite Pagate (Passive)</span>
+                        <strong id="bil_uscite_pagate" class="bilancio-value text-err">− € 0,00</strong>
+                        <span id="bil_uscite_aperte" class="small-text text-muted">Da pagare: € 0,00 (0 debiti)</span>
+                    </div>
+                    <div class="bilancio-card bilancio-net">
+                        <span class="kpi-label">⚖️ Saldo Netto Cassa</span>
+                        <strong id="bil_saldo_netto" class="bilancio-value ok">€ 0,00</strong>
+                        <span id="bil_saldo_sub" class="small-text text-muted">Entrate incassate − Uscite pagate</span>
+                    </div>
+                    <div class="bilancio-card">
+                        <span class="kpi-label">📈 Bilancio Previsionale</span>
+                        <strong id="bil_saldo_prev" class="bilancio-value">€ 0,00</strong>
+                        <span id="bil_prev_sub" class="small-text text-muted">Include crediti e debiti aperti</span>
+                    </div>
+                </div>
+
+                <!-- REGISTRA NUOVA FATTURA -->
+                <div class="section-form-box" data-tool="emetti_fattura">
+                    <h3 class="small-heading">Registra Nuova Fattura</h3>
+                    <div class="form-row form-row-last">
+                        <select id="nuova_fattura_direzione" class="input-compact" aria-label="Tipo movimento fattura">
+                            <option value="ATTIVA">▲ Entrata (+) · Fattura Attiva (Cliente)</option>
+                            <option value="PASSIVA">▼ Uscita (−) · Fattura Passiva (Fornitore)</option>
+                        </select>
+                        <input type="text" id="nuova_fattura_richiedente" placeholder="Cliente o Fornitore / Email">
+                        <input type="text" id="nuova_fattura_desc" placeholder="Descrizione / Causale">
+                        <input type="number" id="nuova_fattura_importo" step="0.01" min="0" placeholder="Importo €" class="input-compact input-short">
+                        <button id="btn_crea_fattura" class="btn btn-primary btn-sm btn-shrink" type="button">+ Registra Fattura</button>
+                    </div>
+                </div>
+
                 <div class="table-wrap">
                     <table>
                         <thead>
                             <tr>
                                 <th>Numero</th>
-                                <th>Direzione</th>
-                                <th>Richiedente</th>
+                                <th>Flusso / Tipo</th>
+                                <th>Cliente / Fornitore</th>
                                 <th>Descrizione</th>
                                 <th>Importo</th>
                                 <th>Stato</th>

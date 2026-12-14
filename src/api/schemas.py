@@ -54,7 +54,7 @@ class SoluzioneRequest(BaseModel):
 
 class NuovaFatturaRequest(BaseModel):
     importo: float
-    direzione: str = "USCITA"
+    direzione: str = "ATTIVA"
     email_cliente: str | None = None
     descrizione: str | None = None
 
@@ -69,6 +69,7 @@ class AggiornaFatturaRequest(BaseModel):
     stato: str | None = None
     direzione: str | None = None
     email_cliente: str | None = None
+    descrizione: str | None = None
 
 
 # --- SUPPORT TICKETS ---

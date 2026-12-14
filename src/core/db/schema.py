@@ -129,7 +129,7 @@ def _create_minutes_tables(cursor: sqlite3.Cursor) -> None:
 
 
 def ensure_fatture_table(conn: sqlite3.Connection) -> None:
-    """Create and migrate the unified `fatture` table."""
+    """Create and migrate the unified `fatture` table with canonical ATTIVA/PASSIVA accounting types."""
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -138,7 +138,7 @@ def ensure_fatture_table(conn: sqlite3.Connection) -> None:
             numero_fattura TEXT UNIQUE NOT NULL,
             importo REAL NOT NULL,
             stato TEXT NOT NULL DEFAULT 'DA_PAGARE',
-            direzione TEXT NOT NULL DEFAULT 'USCITA',
+            direzione TEXT NOT NULL DEFAULT 'ATTIVA',
             email_cliente TEXT,
             creato_da TEXT,
             descrizione TEXT,
@@ -151,13 +151,27 @@ def ensure_fatture_table(conn: sqlite3.Connection) -> None:
         cursor,
         "fatture",
         (
-            ("direzione", "TEXT NOT NULL DEFAULT 'USCITA'"),
+            ("direzione", "TEXT NOT NULL DEFAULT 'ATTIVA'"),
             ("email_cliente", "TEXT"),
             ("creato_da", "TEXT"),
             ("descrizione", "TEXT"),
             ("data_emissione", "TEXT"),
             ("data_scadenza", "TEXT"),
         ),
+    )
+    # Idempotent one-time migration from legacy ambiguous document-direction labels:
+    # legacy 'USCITA' (FA-* active customer invoices) -> 'ATTIVA' (cash inflow +)
+    # legacy 'ENTRATA' (FP-* passive supplier invoices) -> 'PASSIVA' (cash outflow -)
+    cursor.execute(
+        """
+        UPDATE fatture
+        SET direzione = CASE
+            WHEN UPPER(COALESCE(direzione, '')) = 'ENTRATA' OR UPPER(numero_fattura) LIKE 'FP-%' THEN 'PASSIVA'
+            WHEN UPPER(COALESCE(direzione, '')) IN ('USCITA', '') THEN 'ATTIVA'
+            ELSE UPPER(direzione)
+        END
+        WHERE UPPER(COALESCE(direzione, '')) NOT IN ('ATTIVA', 'PASSIVA')
+        """
     )
 
 

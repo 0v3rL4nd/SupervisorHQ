@@ -11,6 +11,7 @@ from src.core.capabilities import require_admin, require_department
 from src.core.db import aggiorna_soluzione, crea_soluzione, elimina_soluzione
 from src.tools.billing_tools import (
     aggiorna_fattura,
+    calcola_bilancio_fatture,
     crea_nuova_fattura,
     elimina_fattura,
     gestisci_pagamento,
@@ -56,10 +57,22 @@ def api_elimina_soluzione(
     return {"status": "ok", "messaggio": "Soluzione eliminata."}
 
 
-# --- FATTURE ---
+# --- FATTURE & BILANCIO ---
+@router.get("/bilancio")
+def get_bilancio_contabile(
+    user: CurrentUser = Depends(require_department("Amministrazione", "Contabilità")),
+):
+    """Restituisce il riepilogo completo del bilancio aziendale (Entrate/Attive vs Uscite/Passive)."""
+    try:
+        return {"status": "ok", "dati": calcola_bilancio_fatture()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Errore calcolo bilancio: {str(e)}")
+
+
 @router.get("/fatture")
 def get_registro_fatture(
     direzione: str | None = Query(None),
+    stato: str | None = Query(None),
     richiedente: str | None = Query(None),
     user: CurrentUser = Depends(require_department("Amministrazione", "Contabilità")),
 ):
@@ -68,11 +81,16 @@ def get_registro_fatture(
         if direzione and direzione.strip().upper() not in {"TUTTE", "ALL", ""}:
             dir_filtro = direzione.strip().upper()
 
+        stato_filtro = None
+        if stato and stato.strip().upper() not in {"TUTTI", "TUTTE", "ALL", ""}:
+            stato_filtro = stato.strip().upper()
+
         fatture = ottieni_tutte_le_fatture(
             direzione=dir_filtro,
+            stato=stato_filtro,
             email_richiedente=richiedente.strip() if richiedente else None,
         )
-        return {"status": "ok", "dati": fatture}
+        return {"status": "ok", "dati": fatture, "bilancio": calcola_bilancio_fatture()}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Errore SQLite: {str(e)}")
 
@@ -162,6 +180,7 @@ def api_aggiorna_fattura(
             stato=req.stato,
             direzione=req.direzione,
             email_cliente=req.email_cliente,
+            descrizione=req.descrizione,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

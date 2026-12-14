@@ -269,18 +269,32 @@ def _exec_fattura(ctx: ExecutionContext) -> tuple[str, str]:
         imp = float(ctx.payload.get("importo") or 0)
         if imp <= 0:
             raise ValueError("Importo non valido per emissione fattura.")
-        params = {"importo": imp}
+        direzione = str(ctx.payload.get("direzione") or "ATTIVA")
+        email_cliente = ctx.payload.get("email_cliente")
+        descrizione = ctx.payload.get("descrizione")
+        params = {
+            "importo": imp,
+            "direzione": direzione,
+            "email_cliente": email_cliente,
+            "descrizione": descrizione,
+        }
         num = esegui_con_policy_verbale(
             user=ctx.user,
             agent_name="Contabilita",
             tool_name="invoice_create_or_update",
             action_type="create",
-            tool_fn=lambda **kw: crea_nuova_fattura(kw["importo"]),
+            tool_fn=lambda **kw: crea_nuova_fattura(
+                kw["importo"],
+                email_cliente=kw.get("email_cliente"),
+                direzione=kw.get("direzione") or "ATTIVA",
+                creato_da=ctx.username,
+                descrizione=kw.get("descrizione"),
+            ),
             params=params,
             approved=True,
             dual_approved=ctx.dual_approved,
         )
-        return "ESEGUITA", f"Nuova fattura emessa: {num} (€ {imp:.2f})"
+        return "ESEGUITA", f"Nuova fattura registrata: {num} ({direzione}, € {imp:.2f})"
 
     if op == "PAGA":
         num = (ctx.payload.get("numero_fattura") or "").strip()

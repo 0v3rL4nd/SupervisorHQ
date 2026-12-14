@@ -12,7 +12,7 @@ from src.core.db import aggiorna_profilo_crm, ensure_fatture_table
 from src.core.db import connection as db_conn
 from src.tools._policy import run_protected_tool
 
-DirezioneFattura = Literal["ENTRATA", "USCITA"]
+DirezioneFattura = Literal["ATTIVA", "PASSIVA"]
 
 DATI_AZIENDALI = {
     "ragione_sociale": "SupervisorHQ S.r.l.",
@@ -45,10 +45,15 @@ def parse_italian_amount(raw: str | float | int) -> float:
 
 
 def _normalizza_direzione(direzione: str | None) -> DirezioneFattura:
-    val = (direzione or "USCITA").strip().upper()
-    if val in {"ENTRATA", "PASSIVA", "ACQUISTO", "FORNITORE", "IN"}:
-        return "ENTRATA"
-    return "USCITA"
+    """
+    Normalize invoice accounting type using unambiguous cash-flow semantics:
+    - 'ATTIVA'  = Active customer invoice -> Cash INFLOW (+ / Ricavo / Entrata)
+    - 'PASSIVA' = Passive supplier invoice -> Cash OUTFLOW (- / Costo / Uscita)
+    """
+    val = (direzione or "ATTIVA").strip().upper()
+    if val in {"PASSIVA", "PASSIVO", "COSTO", "SPESA", "ACQUISTO", "FORNITORE", "DEBITO", "FP", "USCITA", "OUT", "-"}:
+        return "PASSIVA"
+    return "ATTIVA"
 
 
 def _connetti_db() -> sqlite3.Connection:
@@ -94,7 +99,7 @@ def lista_fatture_per_stato(
 ) -> list[dict]:
     """
     Restituisce le fatture filtrabili per stato (`PAGATA`/`DA_PAGARE`),
-    direzione (`ENTRATA`/`USCITA`) e/o email/richiedente (`email_cliente` o `creato_da`).
+    tipo (`ATTIVA` = Entrata/Cliente, `PASSIVA` = Uscita/Fornitore) e/o email/controparte.
     """
     conn = _connetti_db()
     try:
@@ -106,7 +111,7 @@ def lista_fatture_per_stato(
             parametri.append(stato.strip())
 
         if direzione:
-            condizioni.append("UPPER(COALESCE(direzione, 'USCITA')) = UPPER(?)")
+            condizioni.append("UPPER(COALESCE(direzione, 'ATTIVA')) = UPPER(?)")
             parametri.append(_normalizza_direzione(direzione))
 
         if email_richiedente:
@@ -118,15 +123,25 @@ def lista_fatture_per_stato(
         rows = conn.execute(
             f"""
             SELECT numero_fattura, importo, stato,
-                   COALESCE(direzione, 'USCITA') AS direzione,
+                   COALESCE(direzione, 'ATTIVA') AS direzione,
                    email_cliente, creato_da, descrizione, data_emissione, data_scadenza
             FROM fatture
             {where_sql}
-            ORDER BY numero_fattura DESC
+            ORDER BY id DESC, numero_fattura DESC
             """,
             parametri,
         ).fetchall()
-        return [dict(r) for r in rows]
+        result: list[dict] = []
+        for r in rows:
+            item = dict(r)
+            item["direzione"] = _normalizza_direzione(item.get("direzione"))
+            item["flusso_cassa"] = "ENTRATA" if item["direzione"] == "ATTIVA" else "USCITA"
+            item["importo_firmato"] = round(
+                float(item["importo"]) if item["direzione"] == "ATTIVA" else -float(item["importo"]),
+                2,
+            )
+            result.append(item)
+        return result
     finally:
         conn.close()
 
@@ -134,22 +149,92 @@ def lista_fatture_per_stato(
 def ottieni_tutte_le_fatture(
     direzione: str | None = None,
     email_richiedente: str | None = None,
+    stato: str | None = None,
 ) -> list[dict]:
-    """Return all invoices with optional direction and requester filters."""
-    return lista_fatture_per_stato(stato=None, direzione=direzione, email_richiedente=email_richiedente)
+    """Return all invoices with optional type (`ATTIVA`/`PASSIVA`), status, and counterparty filters."""
+    return lista_fatture_per_stato(stato=stato, direzione=direzione, email_richiedente=email_richiedente)
+
+
+def calcola_bilancio_fatture() -> dict:
+    """
+    Compute the exact company balance & cash-flow summary across all invoices:
+    - Realized cash balance (`saldo_cassa_netto`) = Paid Active (Inflows) - Paid Passive (Outflows)
+    - Projected balance (`saldo_previsionale`) = Total Active - Total Passive
+    """
+    tutte = ottieni_tutte_le_fatture()
+
+    entrate_incassate = 0.0
+    entrate_da_incassare = 0.0
+    uscite_pagate = 0.0
+    uscite_da_pagare = 0.0
+    n_attive_pagate = 0
+    n_attive_aperte = 0
+    n_passive_pagate = 0
+    n_passive_aperte = 0
+
+    for f in tutte:
+        imp = round(float(f.get("importo") or 0.0), 2)
+        pagata = (f.get("stato") or "").strip().upper() == "PAGATA"
+        is_attiva = _normalizza_direzione(f.get("direzione")) == "ATTIVA"
+
+        if is_attiva:
+            if pagata:
+                entrate_incassate += imp
+                n_attive_pagate += 1
+            else:
+                entrate_da_incassare += imp
+                n_attive_aperte += 1
+        else:
+            if pagata:
+                uscite_pagate += imp
+                n_passive_pagate += 1
+            else:
+                uscite_da_pagare += imp
+                n_passive_aperte += 1
+
+    entrate_incassate = round(entrate_incassate, 2)
+    entrate_da_incassare = round(entrate_da_incassare, 2)
+    entrate_totali = round(entrate_incassate + entrate_da_incassare, 2)
+
+    uscite_pagate = round(uscite_pagate, 2)
+    uscite_da_pagare = round(uscite_da_pagare, 2)
+    uscite_totali = round(uscite_pagate + uscite_da_pagare, 2)
+
+    saldo_cassa_netto = round(entrate_incassate - uscite_pagate, 2)
+    saldo_previsionale = round(entrate_totali - uscite_totali, 2)
+    tasso_incasso_pct = round((entrate_incassate / entrate_totali) * 100) if entrate_totali > 0 else 0
+    tasso_pagamenti_pct = round((uscite_pagate / uscite_totali) * 100) if uscite_totali > 0 else 0
+
+    return {
+        "entrate_incassate": entrate_incassate,
+        "entrate_da_incassare": entrate_da_incassare,
+        "entrate_totali": entrate_totali,
+        "uscite_pagate": uscite_pagate,
+        "uscite_da_pagare": uscite_da_pagare,
+        "uscite_totali": uscite_totali,
+        "saldo_cassa_netto": saldo_cassa_netto,
+        "saldo_previsionale": saldo_previsionale,
+        "tasso_incasso_pct": tasso_incasso_pct,
+        "tasso_pagamenti_pct": tasso_pagamenti_pct,
+        "n_attive_pagate": n_attive_pagate,
+        "n_attive_aperte": n_attive_aperte,
+        "n_passive_pagate": n_passive_pagate,
+        "n_passive_aperte": n_passive_aperte,
+        "totale_fatture": len(tutte),
+    }
 
 
 def emetti_nuova_fattura(
     importo: float,
     email_cliente: str | None = None,
-    direzione: str = "USCITA",
+    direzione: str = "ATTIVA",
     creato_da: str | None = None,
     descrizione: str | None = None,
     numero_fattura: str | None = None,
 ) -> dict:
     """
-    Registra una nuova fattura `USCITA` (attiva verso cliente, prefisso FA-) o
-    `ENTRATA` (passiva da fornitore, prefisso FP-) agganciata al richiedente.
+    Registra una nuova fattura `ATTIVA` (entrata di cassa / cliente, prefisso FA-) o
+    `PASSIVA` (uscita di cassa / fornitore, prefisso FP-).
     """
     importo_val = round(float(importo), 2)
     if importo_val <= 0:
@@ -159,14 +244,14 @@ def emetti_nuova_fattura(
     richiedente_clean = (email_cliente or creato_da or "").strip() or None
     autore_clean = (creato_da or email_cliente or "sistema").strip()
     desc_clean = (descrizione or "").strip() or (
-        "Fattura attiva emessa verso cliente" if dir_norm == "USCITA" else "Fattura passiva ricevuta da fornitore"
+        "Fattura attiva (entrata da cliente)" if dir_norm == "ATTIVA" else "Fattura passiva (spesa/fornitore)"
     )
 
     oggi = datetime.now()
     data_emissione = oggi.strftime("%Y-%m-%d")
     data_scadenza = (oggi + timedelta(days=30)).strftime("%Y-%m-%d")
     anno = oggi.year
-    prefisso = "FA" if dir_norm == "USCITA" else "FP"
+    prefisso = "FA" if dir_norm == "ATTIVA" else "FP"
 
     conn = _connetti_db()
     try:
@@ -174,7 +259,7 @@ def emetti_nuova_fattura(
             numero = numero_fattura.strip()
         else:
             count = conn.execute(
-                "SELECT COUNT(*) FROM fatture WHERE UPPER(COALESCE(direzione, 'USCITA')) = ?",
+                "SELECT COUNT(*) FROM fatture WHERE UPPER(COALESCE(direzione, 'ATTIVA')) = ?",
                 (dir_norm,),
             ).fetchone()[0]
             numero = f"{prefisso}-{anno}/{count + 1:03d}"
@@ -204,11 +289,11 @@ def emetti_nuova_fattura(
     finally:
         conn.close()
 
-    if richiedente_clean and "@" in richiedente_clean and dir_norm == "USCITA":
+    if richiedente_clean and "@" in richiedente_clean and dir_norm == "ATTIVA":
         try:
             aggiorna_profilo_crm(
                 email_cliente=richiedente_clean,
-                nota_aggiuntiva=f"Emessa fattura {numero} (€ {importo_val:.2f}) - {desc_clean}",
+                nota_aggiuntiva=f"Emessa fattura attiva {numero} (+€ {importo_val:.2f}) - {desc_clean}",
             )
         except Exception:
             pass
@@ -218,6 +303,7 @@ def emetti_nuova_fattura(
         "importo": importo_val,
         "stato": "DA_PAGARE",
         "direzione": dir_norm,
+        "flusso_cassa": "ENTRATA" if dir_norm == "ATTIVA" else "USCITA",
         "email_cliente": richiedente_clean,
         "creato_da": autore_clean,
         "descrizione": desc_clean,
@@ -229,7 +315,7 @@ def emetti_nuova_fattura(
 def crea_nuova_fattura(
     importo: float,
     email_cliente: str | None = None,
-    direzione: str = "USCITA",
+    direzione: str = "ATTIVA",
     creato_da: str | None = None,
     descrizione: str | None = None,
 ) -> str:
@@ -244,7 +330,7 @@ def crea_nuova_fattura(
 
 
 def registra_pagamento_fattura(numero_fattura: str, importo_pagato: float) -> str:
-    """Verifica l'importo e registra il saldo (incasso per USCITA / pagamento per ENTRATA)."""
+    """Verifica l'importo e registra il saldo (incasso per ATTIVA / pagamento per PASSIVA)."""
     fattura = cerca_fattura(numero_fattura)
     if not fattura:
         return f"NON_TROVATA: Nessuna fattura trovata con numero '{numero_fattura}'."
@@ -270,9 +356,9 @@ def registra_pagamento_fattura(numero_fattura: str, importo_pagato: float) -> st
             (fattura["numero_fattura"],),
         )
         conn.commit()
-        verbo = "Incasso" if dir_norm == "USCITA" else "Pagamento passivo"
+        verbo = "Incasso (Entrata +)" if dir_norm == "ATTIVA" else "Pagamento fornitore (Uscita -)"
         return (
-            f"SALDATA: {verbo} di € {importo_versato:.2f} registrato per {fattura['email_cliente'] or 'richiedente n/d'}. "
+            f"SALDATA: {verbo} di € {importo_versato:.2f} registrato per {fattura['email_cliente'] or 'controparte n/d'}. "
             f"La fattura {fattura['numero_fattura']} ({dir_norm}) è ora PAGATA."
         )
     finally:
@@ -290,8 +376,9 @@ def aggiorna_fattura(
     stato: str | None = None,
     direzione: str | None = None,
     email_cliente: str | None = None,
+    descrizione: str | None = None,
 ) -> bool:
-    """Aggiorna importo, stato, direzione e/o richiedente di una fattura esistente."""
+    """Aggiorna importo, stato, tipo (ATTIVA/PASSIVA), controparte e/o descrizione di una fattura."""
     campi: list[str] = []
     valori: list[object] = []
 
@@ -304,6 +391,10 @@ def aggiorna_fattura(
 
     if stato is not None:
         stato_norm = stato.strip().upper()
+        if stato_norm in {"INCASSATA", "SALDATA"}:
+            stato_norm = "PAGATA"
+        elif stato_norm in {"DA_INCASSARE", "APERTA"}:
+            stato_norm = "DA_PAGARE"
         if stato_norm not in {"PAGATA", "DA_PAGARE"}:
             raise ValueError("Stato non valido. Usa 'PAGATA' o 'DA_PAGARE'.")
         campi.append("stato = ?")
@@ -316,6 +407,10 @@ def aggiorna_fattura(
     if email_cliente is not None:
         campi.append("email_cliente = ?")
         valori.append(email_cliente.strip() or None)
+
+    if descrizione is not None:
+        campi.append("descrizione = ?")
+        valori.append(descrizione.strip() or None)
 
     if not campi:
         return False
@@ -370,7 +465,7 @@ def emetti_nuova_fattura_protetta(
     user: CurrentUser,
     agent_name: str = "Contabilita",
     email_cliente: str | None = None,
-    direzione: str = "USCITA",
+    direzione: str = "ATTIVA",
     descrizione: str | None = None,
     approved: bool = False,
 ) -> dict:
