@@ -135,3 +135,79 @@ def lista_task_collaborativi(limite: int = 50) -> list[dict[str, Any]]:
             ]
     except sqlite3.OperationalError:
         return []
+
+def salva_messaggio_chat_portale(
+    email_cliente: str,
+    ruolo_msg: str,
+    contenuto: str,
+    session_id: str = "default",
+    allegato_nome: str | None = None,
+    azione_proposta: dict[str, Any] | None = None,
+) -> None:
+    """Persist a customer portal chat turn in SQLite."""
+    ts = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
+    email_norm = (email_cliente or "").strip().lower()
+    with db_conn.get_connection() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS portal_chat_messaggi (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email_cliente TEXT NOT NULL,
+                session_id TEXT NOT NULL DEFAULT 'default',
+                ruolo_msg TEXT NOT NULL,
+                contenuto TEXT NOT NULL,
+                allegato_nome TEXT,
+                azione_proposta_json TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO portal_chat_messaggi
+                (email_cliente, session_id, ruolo_msg, contenuto, allegato_nome, azione_proposta_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                email_norm,
+                session_id,
+                ruolo_msg,
+                contenuto,
+                allegato_nome,
+                json.dumps(azione_proposta, ensure_ascii=False) if azione_proposta else None,
+                ts,
+            ),
+        )
+        conn.commit()
+
+
+def ottieni_storico_chat_portale(
+    email_cliente: str,
+    session_id: str = "default",
+    limite: int = 30,
+) -> list[dict[str, Any]]:
+    """Load the latest customer portal chat messages in chronological order."""
+    email_norm = (email_cliente or "").strip().lower()
+    if not email_norm:
+        return []
+    try:
+        with db_conn.get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT ruolo_msg, contenuto, allegato_nome, azione_proposta_json, created_at
+                FROM portal_chat_messaggi
+                WHERE email_cliente = ? AND session_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (email_norm, session_id, limite),
+            ).fetchall()
+            risultati = []
+            for r in reversed(rows):
+                item = dict(r)
+                raw_az = item.pop("azione_proposta_json", None)
+                item["azione_proposta"] = json.loads(raw_az) if raw_az else None
+                risultati.append(item)
+            return risultati
+    except sqlite3.OperationalError:
+        return []

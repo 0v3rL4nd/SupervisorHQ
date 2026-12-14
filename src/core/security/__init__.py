@@ -21,10 +21,13 @@ from src.core.security.output_dlp import ispeziona_output_dlp
 from src.core.security.rate_limiter import reset_rate_limit, verifica_rate_limit
 from src.core.security.risk_scoring import calcola_rischio_azione, calculate_action_risk
 from src.core.security.upload_guard import (
+    ALLOWED_IMAGE_EXTENSIONS,
     ALLOWED_UPLOAD_EXTENSIONS,
     ESTENSIONI_UPLOAD_SICURE,
+    IMAGE_MIME_BY_EXT,
     MAX_FILE_SIZE_BYTES,
     valida_magic_bytes_upload,
+    validate_chat_attachment_magic_bytes,
     validate_upload_magic_bytes,
 )
 
@@ -50,9 +53,12 @@ __all__ = [
     "verifica_rate_limit",
     "calculate_action_risk",
     "calcola_rischio_azione",
+    "ALLOWED_IMAGE_EXTENSIONS",
     "ALLOWED_UPLOAD_EXTENSIONS",
     "ESTENSIONI_UPLOAD_SICURE",
+    "IMAGE_MIME_BY_EXT",
     "MAX_FILE_SIZE_BYTES",
+    "validate_chat_attachment_magic_bytes",
     "validate_upload_magic_bytes",
     "valida_magic_bytes_upload",
 ]

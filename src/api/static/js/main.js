@@ -1,8 +1,8 @@
 import { apiFetch, getToken, setToken, clearToken, fetchCapabilities } from './api.js';
+import { showToast } from './dom.js';
 import { clearCurrentCaps } from './session.js';
 import {
     caricaCatalogoClienti,
-    inviaPraticaCliente,
     inizializzaEventiClient,
 } from './client.js';
 import {
@@ -12,7 +12,11 @@ import {
     ripristinaPolicyDefault,
     caricaSessioniSoc,
 } from './capabilities_ui.js';
-import { caricaStoricoChatInterna } from './admin_chat.js';
+import {
+    aggiornaChipAllegatoAdmin,
+    caricaStoricoChatInterna,
+    impostaModalitaChatAdmin,
+} from './admin_chat.js';
 import {
     caricaTuttiDatiAdmin,
     sincronizzaInbox,
@@ -36,7 +40,6 @@ import {
     esportaAuditSicurezza,
     reindicizzaKnowledgeBase,
 } from './admin.js';
-
 import {
     caricaBlackboardECrm,
     caricaBlackboard,
@@ -56,10 +59,19 @@ function applicaTema(tema) {
     }
 }
 
-function aggiornaPulsanteLogout() {
+function aggiornaStatoNavbar(vistaAttiva = null) {
+    const isAuth = Boolean(getToken());
     const btnLogout = document.getElementById('btn_logout');
-    if (btnLogout) {
-        btnLogout.classList.toggle('hidden', !Boolean(getToken()));
+    const navPill = document.getElementById('nav_user_pill');
+    if (btnLogout) btnLogout.classList.toggle('hidden', !isAuth);
+    if (navPill && !isAuth) navPill.classList.add('hidden');
+
+    if (vistaAttiva) {
+        document.getElementById('btn_vista_clienti')?.classList.toggle('active', vistaAttiva === 'view_client');
+        document.getElementById('btn_vista_admin')?.classList.toggle(
+            'active',
+            vistaAttiva === 'view_admin' || vistaAttiva === 'view_login'
+        );
     }
 }
 
@@ -68,7 +80,18 @@ export function mostraVista(nome) {
         document.getElementById(id)?.classList.add('hidden');
     });
     document.getElementById(nome)?.classList.remove('hidden');
-    aggiornaPulsanteLogout();
+    aggiornaStatoNavbar(nome);
+
+    if (nome === 'view_login') {
+        window.setTimeout(() => document.getElementById('login_user')?.focus(), 40);
+    }
+}
+
+function chiudiMenuMobile() {
+    const sidebar = document.getElementById('admin_sidebar');
+    const toggle = document.getElementById('btn_mobile_menu');
+    sidebar?.classList.remove('sidebar-open');
+    toggle?.setAttribute('aria-expanded', 'false');
 }
 
 function attivaTab(tabId) {
@@ -87,6 +110,8 @@ function attivaTab(tabId) {
     if (titleEl && titolo) {
         titleEl.textContent = titolo;
     }
+    chiudiMenuMobile();
+
     if (tabId === 'tab_chat') {
         caricaStoricoChatInterna();
     }
@@ -127,11 +152,26 @@ export function gestisciSessioneScaduta(
     }
 }
 
-async function eseguiLogin() {
-    const username = document.getElementById('login_user').value.trim();
-    const password = document.getElementById('login_pass').value.trim();
+async function eseguiLogin(e = null) {
+    if (e) e.preventDefault();
+    const userInput = document.getElementById('login_user');
+    const passInput = document.getElementById('login_pass');
+    const btn = document.getElementById('btn_do_login');
     const err = document.getElementById('login_err');
+
+    const username = (userInput?.value || '').trim();
+    const password = (passInput?.value || '').trim();
     if (err) err.textContent = '';
+
+    if (!username || !password) {
+        if (err) err.textContent = 'Inserisci username e password.';
+        return;
+    }
+
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Accesso in corso...';
+    }
 
     try {
         const res = await apiFetch(
@@ -143,10 +183,17 @@ async function eseguiLogin() {
             false
         );
         setToken(res.access_token);
+        if (passInput) passInput.value = '';
         mostraVista('view_admin');
         await caricaWorkspaceDipendente();
-    } catch (e) {
-        if (err) err.textContent = e.message;
+        showToast(`Benvenuto, ${res.nome || res.username}!`, 'ok');
+    } catch (ex) {
+        if (err) err.textContent = ex.message;
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'Accedi al Workspace';
+        }
     }
 }
 
@@ -160,7 +207,10 @@ async function eseguiLogout() {
     } finally {
         clearToken();
         clearCurrentCaps();
+        const sidebarUser = document.getElementById('sidebar_user_name');
+        if (sidebarUser) sidebarUser.textContent = '—';
         mostraVista('view_client');
+        showToast('Sessione chiusa correttamente.', 'info');
     }
 }
 
@@ -168,7 +218,7 @@ window.addEventListener('shq:unauthorized', (e) => {
     gestisciSessioneScaduta(e?.detail?.message);
 });
 
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
     applicaTema(localStorage.getItem('shq_theme') || 'dark');
 
     document.getElementById('btn_theme_toggle')?.addEventListener('click', () => {
@@ -176,15 +226,31 @@ document.addEventListener('DOMContentLoaded', () => {
         applicaTema(current === 'dark' ? 'light' : 'dark');
     });
 
-    mostraVista('view_client');
     caricaCatalogoClienti();
     inizializzaEventiClient();
     inizializzaFattureUI();
 
-    document.getElementById('btn_vista_clienti')?.addEventListener('click', () => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('google_connected') === '1') {
+        window.history.replaceState({}, document.title, window.location.pathname);
+        if (getToken()) {
+            mostraVista('view_admin');
+            await caricaWorkspaceDipendente();
+            showToast('Account Google collegato con successo!', 'ok');
+        } else {
+            mostraVista('view_login');
+            showToast('Account Google collegato! Accedi per continuare.', 'ok');
+        }
+    } else {
+        mostraVista('view_client');
+    }
+
+    const vaiPortaleClienti = () => {
         mostraVista('view_client');
         caricaCatalogoClienti();
-    });
+    };
+    document.getElementById('btn_brand_home')?.addEventListener('click', vaiPortaleClienti);
+    document.getElementById('btn_vista_clienti')?.addEventListener('click', vaiPortaleClienti);
 
     document.getElementById('btn_vista_admin')?.addEventListener('click', async () => {
         if (getToken()) {
@@ -196,14 +262,41 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     document.getElementById('btn_logout')?.addEventListener('click', eseguiLogout);
-    document.getElementById('btn_invia_pratica')?.addEventListener('click', inviaPraticaCliente);
-    document.getElementById('btn_do_login')?.addEventListener('click', eseguiLogin);
+    document.getElementById('login_form')?.addEventListener('submit', eseguiLogin);
+
+    document.getElementById('btn_toggle_pass')?.addEventListener('click', () => {
+        const passInput = document.getElementById('login_pass');
+        const toggleBtn = document.getElementById('btn_toggle_pass');
+        if (!passInput) return;
+        const showing = passInput.type === 'text';
+        passInput.type = showing ? 'password' : 'text';
+        if (toggleBtn) toggleBtn.textContent = showing ? '👁️' : '🙈';
+    });
+
+    document.getElementById('btn_mobile_menu')?.addEventListener('click', () => {
+        const sidebar = document.getElementById('admin_sidebar');
+        const btn = document.getElementById('btn_mobile_menu');
+        const open = sidebar?.classList.toggle('sidebar-open');
+        btn?.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+
     document.getElementById('btn_collega_google')?.addEventListener('click', collegaGoogle);
 
     document.querySelectorAll('.tab-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
             if (!btn.dataset.tab) return;
             attivaTab(btn.dataset.tab);
+        });
+    });
+
+    document.querySelectorAll('.bento-clickable[data-jump-tab]').forEach((card) => {
+        card.addEventListener('click', () => {
+            const targetTab = card.dataset.jumpTab;
+            if (!targetTab) return;
+            const tabBtn = document.querySelector(`.tab-btn[data-tab="${targetTab}"]`);
+            if (tabBtn && tabBtn.style.display !== 'none') {
+                attivaTab(targetTab);
+            }
         });
     });
 
@@ -232,6 +325,11 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn_crea_soluzione')?.addEventListener('click', creaSoluzioneAdmin);
     document.getElementById('btn_send_chat')?.addEventListener('click', () => inviaChatInterna());
     document.getElementById('btn_refresh_chat_storico')?.addEventListener('click', caricaStoricoChatInterna);
+    document.getElementById('chat_file_input')?.addEventListener('change', () => {
+        aggiornaChipAllegatoAdmin();
+        const file = document.getElementById('chat_file_input')?.files?.[0];
+        if (file) showToast(`Allegato pronto: ${file.name}`, 'info');
+    });
     document.getElementById('chat_input')?.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
@@ -249,8 +347,18 @@ document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('verbale_anteprima')?.classList.add('hidden');
     });
 
+    document.querySelectorAll('#admin_chat_mode .mode-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            impostaModalitaChatAdmin(btn.dataset.mode || 'auto');
+        });
+    });
+
     document.querySelectorAll('.chip-chat').forEach((chip) => {
-        chip.addEventListener('click', () => inviaChatInterna(chip.dataset.q));
+        chip.addEventListener('click', () => {
+            const chipMode = chip.dataset.chipMode || null;
+            if (chipMode) impostaModalitaChatAdmin(chipMode);
+            inviaChatInterna(chip.dataset.q, chipMode);
+        });
     });
 
     // SOC: Sessioni JWT, Lockout & Policy Matrix
@@ -271,5 +379,14 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn_salva_crm')?.addEventListener('click', salvaClienteCrm);
     document.getElementById('btn_chiudi_crm_dettaglio')?.addEventListener('click', () => {
         document.getElementById('crm_dettaglio_box')?.classList.add('hidden');
+    });
+
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            ['verbale_anteprima', 'bb_dettaglio_box', 'crm_dettaglio_box'].forEach((id) => {
+                document.getElementById(id)?.classList.add('hidden');
+            });
+            chiudiMenuMobile();
+        }
     });
 });

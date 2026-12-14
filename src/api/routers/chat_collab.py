@@ -3,22 +3,32 @@
 from __future__ import annotations
 
 import logging
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Form, UploadFile, File
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 
+from src.agents.minutes import esegui_azione_verbale
 from src.api.deps import CACHE_EMAIL_PER_UTENTE, enforce_semantic_firewall
-from src.api.schemas import ChatInternaRequest, RichiestaCollaborativa
+from src.api.schemas import ApprovaAzioneVerbaleRequest, ChatInternaRequest, RichiestaCollaborativa
 from src.core import security as sec_guard
 from src.core.auth import CurrentUser
 from src.core.capabilities import get_current_employee
 from src.core.db import (
     lista_task_collaborativi,
     lista_tutti_ticket,
+    ottieni_azione_verbale,
     ottieni_storico_chat_interna,
     ottieni_tutte_le_soluzioni,
+    registra_evento_sicurezza,
 )
 from src.core.llm_router import genera_risposta_llm, ottieni_stato_router_llm
 from src.core.policy_pep import PolicyDeniedError
+from src.core.security import calcola_rischio_azione
+from src.services.multimodal_chat_service import (
+    async_sse_from_sync_stream,
+    esegui_chat_dipendente_multimodale,
+    stream_chat_dipendente,
+)
 from src.tools.billing_tools import ottieni_tutte_le_fatture
 from src.tools.calendar_tools import ottieni_prossimi_eventi
 from src.tools.email_tools import leggi_email_non_lette
@@ -217,3 +227,120 @@ def chat_assistente_interno(
 def api_stato_router_llm(user: CurrentUser = Depends(get_current_employee)):
     """Restituisce i provider e i modelli configurati per ciascuna fascia di complessità (low/medium/high)."""
     return {"status": "ok", "dati": ottieni_stato_router_llm()}
+
+
+@router.post("/chat/multimodale")
+async def api_chat_dipendente_multimodale(
+    domanda: str = Form(""),
+    session_id: str = Form("default"),
+    modalita: str = Form("auto"),
+    file: UploadFile | None = File(None),
+    user: CurrentUser = Depends(get_current_employee),
+):
+    """Chat interna multi-modale & colloquiale con allegati (doc/immagini), RAG ibrido e proposta azioni HITL."""
+    try:
+        contenuto = await file.read() if file else None
+        filename = file.filename if file else None
+        esito = await run_in_threadpool(
+            esegui_chat_dipendente_multimodale,
+            user=user,
+            domanda=domanda,
+            session_id=session_id,
+            modalita=modalita,
+            file_bytes=contenuto,
+            filename=filename,
+        )
+        return {"status": "ok", **esito}
+    except HTTPException:
+        raise
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("[CHAT MULTIMODALE] Errore per %s", user.username)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/chat/stream")
+async def api_chat_dipendente_stream(
+    domanda: str = Form(""),
+    session_id: str = Form("default"),
+    modalita: str = Form("auto"),
+    file: UploadFile | None = File(None),
+    user: CurrentUser = Depends(get_current_employee),
+):
+    """SSE streaming endpoint for Employee Internal Chat (thinking steps + live tokens + citations + HITL)."""
+    contenuto = await file.read() if file else None
+    filename = file.filename if file else None
+
+    return StreamingResponse(
+        async_sse_from_sync_stream(
+            lambda: stream_chat_dipendente(
+                user=user,
+                domanda=domanda,
+                session_id=session_id,
+                modalita=modalita,
+                file_bytes=contenuto,
+                filename=filename,
+            )
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/chat/azioni/{azione_id}/conferma")
+async def api_conferma_azione_da_chat(
+    azione_id: int,
+    req: ApprovaAzioneVerbaleRequest | None = None,
+    user: CurrentUser = Depends(get_current_employee),
+):
+    """Esegue in modalità HITL (con supporto doppia conferma) un'azione proposta dalla chat multi-modale."""
+    try:
+        azione = ottieni_azione_verbale(azione_id)
+        if not azione:
+            raise ValueError(f"Azione #{azione_id} non trovata.")
+
+        rischio = calcola_rischio_azione(azione["tipo"], azione.get("payload"))
+        dual_approved = False
+        if rischio["richiede_doppia_conferma"]:
+            motivo = (req.motivo_conferma or "").strip() if req else ""
+            if not (req and req.conferma_critica and len(motivo) >= 5):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Azione ad ALTO RISCHIO ({' '.join(rischio['motivi'])}). "
+                        "Richiesta doppia conferma con un motivo esplicito (min. 5 caratteri)."
+                    ),
+                )
+            dual_approved = True
+            registra_evento_sicurezza(
+                modulo="HITL",
+                livello_rischio="ALTO",
+                azione="APPROVATA_CON_CONFERMA",
+                dettaglio=f"Azione chat #{azione_id} ({azione['tipo']}) approvata. Motivo: {motivo}",
+                utente_o_mittente=user.username,
+                contesto="doppia_conferma_chat_hitl",
+            )
+
+        res = await run_in_threadpool(
+            esegui_azione_verbale,
+            azione_id,
+            username=user.username,
+            is_admin=user.is_admin,
+            dual_approved=dual_approved,
+        )
+        return {"status": "ok", "dati": res}
+    except HTTPException:
+        raise
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("[CHAT MULTIMODALE] Errore per %s", user.username)
+        raise HTTPException(status_code=500, detail=str(e))

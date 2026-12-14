@@ -33,6 +33,20 @@ export function applicaCapabilitiesUI(caps) {
         node.style.display = haTool(tool) ? '' : 'none';
     });
 
+    const userNameEl = document.getElementById('sidebar_user_name');
+    if (userNameEl) {
+        userNameEl.textContent = currentCaps.username || '—';
+    }
+    const navPill = document.getElementById('nav_user_pill');
+    if (navPill) {
+        if (currentCaps.username) {
+            navPill.textContent = `👤 ${currentCaps.username}`;
+            navPill.classList.remove('hidden');
+        } else {
+            navPill.classList.add('hidden');
+        }
+    }
+
     const badgeContainer = document.getElementById('user-roles-badges');
     if (badgeContainer) {
         const badges = (currentCaps.assegnazioni || []).map((a) => {

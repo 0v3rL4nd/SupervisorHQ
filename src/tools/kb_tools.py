@@ -14,6 +14,7 @@ from src.core.policy_pep import ApprovalRequiredError, enforce_policy
 from src.core.rbac_rag import (
     RagChunkResult,
     RagIngestResult,
+    estrai_citazioni_rag,
     formatta_contesto_rag_sicuro,
     indicizza_documento_rbac,
     init_rag_tables,
@@ -29,6 +30,7 @@ class KbSearchOutput(BaseModel):
     query: str
     chunks: list[RagChunkResult]
     formatted_context: str
+    citations: list[dict[str, Any]] = []
     dlp_violations: list[str] = []
 
 
@@ -161,6 +163,7 @@ def tool_kb_search_rbac(
         query=query,
         chunks=chunks,
         formatted_context=dlp["testo_redatto"],
+        citations=estrai_citazioni_rag(chunks),
         dlp_violations=dlp["violazioni"],
     )
 
@@ -276,6 +279,10 @@ def tool_kb_delete_document(
             raise FileNotFoundError(f"Documento '{nome_file}' non presente nella Knowledge Base.")
 
         doc_id = int(doc["id"])
+        try:
+            conn.execute("DELETE FROM kb_chunks_fts WHERE document_id = ?", (doc_id,))
+        except sqlite3.OperationalError:
+            pass
         cur_chunks = conn.execute("DELETE FROM kb_chunks WHERE document_id = ?", (doc_id,))
         deleted_chunks = int(cur_chunks.rowcount or 0)
         conn.execute("DELETE FROM kb_documents WHERE id = ?", (doc_id,))

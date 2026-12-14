@@ -73,7 +73,65 @@ def init_rag_tables(conn: sqlite3.Connection) -> None:
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_kb_chunks_doc ON kb_chunks(document_id)")
+    try:
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunks_fts USING fts5(
+                content,
+                chunk_id UNINDEXED,
+                document_id UNINDEXED,
+                tokenize='unicode61 remove_diacritics 2'
+            )
+            """
+        )
+    except sqlite3.OperationalError:
+        pass
     conn.commit()
+
+
+def _build_fts_query(query: str) -> str:
+    """Convert a natural-language query into a safe FTS5 OR-prefix MATCH expression."""
+    tokens = [t for t in re.findall(r"[A-Za-z0-9À-ÖØ-öø-ÿ_]+", (query or "").lower()) if len(t) >= 2]
+    unique_tokens = list(dict.fromkeys(tokens))[:12]
+    if not unique_tokens:
+        return ""
+    return " OR ".join(f'"{tok}"*' for tok in unique_tokens)
+
+
+def _query_fts5_ranks(
+    conn: sqlite3.Connection,
+    query: str,
+    allowed_doc_ids: set[int],
+) -> dict[int, int]:
+    """Return {chunk_id: 1-based BM25 rank} restricted strictly to RBAC-authorized document IDs."""
+    fts_q = _build_fts_query(query)
+    if not fts_q or not allowed_doc_ids:
+        return {}
+    try:
+        # Backfill FTS5 lazily if chunks exist from an older DB without FTS rows
+        has_fts = conn.execute("SELECT 1 FROM kb_chunks_fts LIMIT 1").fetchone()
+        if not has_fts:
+            conn.execute(
+                "INSERT INTO kb_chunks_fts (content, chunk_id, document_id) "
+                "SELECT content, id, document_id FROM kb_chunks"
+            )
+            conn.commit()
+
+        placeholders = ",".join("?" for _ in allowed_doc_ids)
+        rows = conn.execute(
+            f"""
+            SELECT chunk_id, bm25(kb_chunks_fts) AS rank_score
+            FROM kb_chunks_fts
+            WHERE kb_chunks_fts MATCH ?
+              AND document_id IN ({placeholders})
+            ORDER BY rank_score ASC
+            LIMIT 40
+            """,
+            (fts_q, *allowed_doc_ids),
+        ).fetchall()
+        return {int(r["chunk_id"]): idx + 1 for idx, r in enumerate(rows)}
+    except sqlite3.OperationalError:
+        return {}
 
 
 def _normalizza_ruoli(
@@ -239,6 +297,12 @@ def indicizza_documento_rbac(
 
     with get_connection() as conn:
         init_rag_tables(conn)
+        old_doc = conn.execute("SELECT id FROM kb_documents WHERE nome_file = ?", (nome_file,)).fetchone()
+        if old_doc:
+            try:
+                conn.execute("DELETE FROM kb_chunks_fts WHERE document_id = ?", (int(old_doc["id"]),))
+            except sqlite3.OperationalError:
+                pass
         conn.execute("DELETE FROM kb_documents WHERE nome_file = ?", (nome_file,))
         cur = conn.execute(
             """
@@ -263,13 +327,21 @@ def indicizza_documento_rbac(
         for idx, chunk_text in enumerate(chunks):
             emb = embedder(chunk_text)
             emb_json = json.dumps(emb) if emb else None
-            conn.execute(
+            c_cur = conn.execute(
                 """
                 INSERT INTO kb_chunks (document_id, chunk_index, content, embedding_json)
                 VALUES (?, ?, ?, ?)
                 """,
                 (doc_id, idx, chunk_text, emb_json),
             )
+            chunk_id = int(c_cur.lastrowid)
+            try:
+                conn.execute(
+                    "INSERT INTO kb_chunks_fts (content, chunk_id, document_id) VALUES (?, ?, ?)",
+                    (chunk_text, chunk_id, doc_id),
+                )
+            except sqlite3.OperationalError:
+                pass
         conn.commit()
 
     # Sincronizza anche la tabella granulare `documenti_acl` se inizializzata
@@ -303,6 +375,31 @@ def indicizza_documento_rbac(
         allowed_departments=depts_norm,
         chunks_indexed=len(chunks),
     )
+
+
+def estrai_citazioni_rag(chunks: list[RagChunkResult]) -> list[dict[str, Any]]:
+    """Build structured, UI-ready citation metadata from RBAC-filtered RAG chunks."""
+    citations: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for c in chunks:
+        key = (c.nome_file, c.chunk_index)
+        if key in seen:
+            continue
+        seen.add(key)
+        snippet = (c.content or "").strip().replace("\n", " ")
+        if len(snippet) > 160:
+            snippet = snippet[:157].rstrip() + "..."
+        citations.append(
+            {
+                "nome_file": c.nome_file,
+                "titolo": c.titolo,
+                "classification": c.classification,
+                "chunk_index": c.chunk_index,
+                "score": c.score,
+                "estratto": snippet,
+            }
+        )
+    return citations
 
 
 def formatta_contesto_rag_sicuro(chunks: list[RagChunkResult]) -> str:
@@ -415,23 +512,51 @@ def recupera_contesto_rbac(
             """,
             tuple(doc_consentiti.keys()),
         ).fetchall()
+        fts_ranks = _query_fts5_ranks(conn, query, set(doc_consentiti.keys()))
 
-    risultati: list[RagChunkResult] = []
+    # Compute dense vector similarity ranks and lexical scores for hybrid Reciprocal Rank Fusion (RRF)
+    dense_scores: dict[int, float] = {}
+    lex_scores: dict[int, float] = {}
     for row in chunk_rows:
-        doc = doc_consentiti[int(row["document_id"])]
-        lex = _lexical_score(query, row["content"])
-        score = lex
+        cid = int(row["id"])
+        lex_scores[cid] = _lexical_score(query, row["content"])
         if query_emb and row["embedding_json"]:
             try:
                 emb_vec = json.loads(row["embedding_json"])
-                vec_sim = max(0.0, _cosine_similarity(query_emb, emb_vec))
-                score = round(0.7 * vec_sim + 0.3 * lex, 4)
+                dense_scores[cid] = max(0.0, _cosine_similarity(query_emb, emb_vec))
             except Exception:
-                score = lex
+                pass
+
+    dense_ranks: dict[int, int] = {}
+    if dense_scores:
+        ordered_dense = sorted(dense_scores.items(), key=lambda kv: kv[1], reverse=True)
+        dense_ranks = {cid: idx + 1 for idx, (cid, val) in enumerate(ordered_dense) if val > 0.0}
+
+    rrf_k = 60.0
+    risultati: list[RagChunkResult] = []
+    for row in chunk_rows:
+        cid = int(row["id"])
+        doc = doc_consentiti[int(row["document_id"])]
+        lex = lex_scores.get(cid, 0.0)
+        vec_sim = dense_scores.get(cid, 0.0)
+        fts_rank = fts_ranks.get(cid)
+        dense_rank = dense_ranks.get(cid)
+
+        # Hybrid RRF (FTS5 BM25 + Dense Vector) blended with direct lexical/semantic signal
+        rrf_score = 0.0
+        if fts_rank is not None:
+            rrf_score += 1.0 / (rrf_k + fts_rank)
+        if dense_rank is not None:
+            rrf_score += 1.2 / (rrf_k + dense_rank)
+
+        if fts_rank is not None or dense_rank is not None:
+            score = round(rrf_score * 30.0 + 0.35 * vec_sim + 0.15 * lex, 4)
+        else:
+            score = round(lex, 4)
 
         risultati.append(
             RagChunkResult(
-                chunk_id=int(row["id"]),
+                chunk_id=cid,
                 document_id=int(doc["id"]),
                 nome_file=doc["nome_file"],
                 titolo=doc["titolo"],

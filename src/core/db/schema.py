@@ -295,6 +295,21 @@ def _create_memory_and_crm_tables(cursor: sqlite3.Cursor) -> None:
         )
         """
     )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS portal_chat_messaggi
+        (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email_cliente TEXT NOT NULL,
+            session_id TEXT NOT NULL DEFAULT 'default',
+            ruolo_msg TEXT NOT NULL,
+            contenuto TEXT NOT NULL,
+            allegato_nome TEXT,
+            azione_proposta_json TEXT,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
 
 
 def _create_kb_tables(cursor: sqlite3.Cursor) -> None:

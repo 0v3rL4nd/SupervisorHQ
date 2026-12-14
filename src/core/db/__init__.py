@@ -34,6 +34,8 @@ from src.core.db.chat_blackboard_repo import (
     ottieni_storico_chat_interna,
     salva_messaggio_chat_interna,
     salva_stato_blackboard,
+    salva_messaggio_chat_portale,
+    ottieni_storico_chat_portale,
 )
 from src.core.db.crm_repo import (
     aggiorna_profilo_crm,
@@ -129,4 +131,6 @@ __all__ = [
     "ottieni_storico_chat_interna",
     "salva_stato_blackboard",
     "lista_task_collaborativi",
+    "salva_messaggio_chat_portale",
+    "ottieni_storico_chat_portale",
 ]
