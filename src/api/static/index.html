@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SupervisorHQ — Multi-Agent Office</title>
-    <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="/static/css/style.css?v=20261215c">
 </head>
 <body>
     <!-- TOP NAVBAR GLOBALE -->
@@ -132,16 +132,28 @@
                 <div class="card-header">
                     <div>
                         <h2>I Miei Ticket di Assistenza</h2>
-                        <span class="text-muted small-text">Monitora l'avanzamento delle segnalazioni in tempo reale</span>
+                        <span class="text-muted small-text">Accesso protetto con codice OTP via email per tutelare la tua privacy</span>
+                    </div>
+                    <div class="toolbar-inline">
+                        <span id="portal_otp_badge" class="badge badge-warn">🔒 Non verificata</span>
+                        <button id="btn_logout_portal_otp" class="btn btn-ghost btn-sm hidden" type="button" title="Disconnetti sessione email">Cambia email</button>
                     </div>
                 </div>
                 <div class="form-row">
                     <input type="email" id="client_lookup_email" autocomplete="email" placeholder="Email usata per i ticket">
-                    <button id="btn_cerca_ticket_cliente" class="btn btn-primary btn-shrink" type="button">Verifica</button>
+                    <button id="btn_request_portal_otp" class="btn btn-sm btn-shrink" type="button">Invia OTP</button>
+                    <button id="btn_cerca_ticket_cliente" class="btn btn-primary btn-shrink" type="button">Cerca Ticket</button>
+                </div>
+                <div id="portal_otp_box" class="otp-verify-box hidden">
+                    <div id="portal_otp_hint" class="small-text text-muted"></div>
+                    <div class="form-row form-row-last">
+                        <input type="text" id="portal_otp_code" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="Codice OTP a 6 cifre" class="input-compact">
+                        <button id="btn_verify_portal_otp" class="btn btn-success btn-sm btn-shrink" type="button">Conferma OTP</button>
+                    </div>
                 </div>
                 <div id="client_tickets_kpi" class="client-kpi-row hidden"></div>
                 <div id="client_tickets_list" class="client-tickets-stack">
-                    <p class="table-empty">Inserisci la tua email e clicca su Verifica per consultare lo stato dei ticket.</p>
+                    <p class="table-empty">Inserisci la tua email, verifica il codice OTP e consulta i tuoi ticket in sicurezza.</p>
                 </div>
             </section>
         </div>
@@ -215,8 +227,13 @@
                 <button class="side-link tab-btn" data-tab="tab_documenti" data-module="documenti" data-title="Archivio Documenti & Knowledge Base" type="button">
                     <span aria-hidden="true">📂</span> Documenti
                 </button>
-                <button class="side-link tab-btn" data-tab="tab_verbali" data-module="verbali" data-title="Verbali di Riunione & Azioni HITL" type="button">
-                    <span aria-hidden="true">📝</span> Verbali & HITL
+                <button class="side-link tab-btn" data-tab="tab_hitl" data-module="verbali" data-title="Coda Azioni HITL" type="button">
+                    <span aria-hidden="true">⚡</span>
+                    <span>Coda HITL</span>
+                    <span id="sidebar_hitl_badge" class="badge badge-warn sidebar-pill-count hidden">0</span>
+                </button>
+                <button class="side-link tab-btn" data-tab="tab_verbali" data-module="verbali" data-title="Verbali di Riunione" type="button">
+                    <span aria-hidden="true">📝</span> Verbali
                 </button>
                 <button class="side-link tab-btn" data-tab="tab_chat" data-module="chat_ai" data-title="Assistente Interno AI" type="button">
                     <span aria-hidden="true">💬</span> Chat Interna
@@ -320,13 +337,13 @@
                 </div>
 
                 <!-- WIDGET CODA APPROVAZIONI HITL -->
-                <div class="bento-card" data-module="verbali">
+                <div class="bento-card bento-clickable" data-module="verbali" data-jump-tab="tab_hitl" title="Vai alla Coda Azioni HITL">
                     <div class="bento-top">
                         <span class="kpi-label">Coda Approvazioni HITL</span>
                         <span class="bento-icon" aria-hidden="true">⚡</span>
                     </div>
                     <span id="kpi_hitl_pending" class="kpi-value warn">0</span>
-                    <span class="kpi-sub">Azioni da verbali in attesa di conferma</span>
+                    <span class="kpi-sub">Azioni da verbali, portale e chat in attesa</span>
                     <button id="btn_goto_verbali" class="btn btn-sm btn-bento-cta" type="button">Apri Coda HITL →</button>
                 </div>
 
@@ -573,66 +590,59 @@
                 </div>
             </div>
 
-            <!-- TAB VERBALI UNIFICATO CON TENDINA SOTTO-PAGINE -->
+            <!-- TAB DEDICATO: CODA AZIONI HITL -->
+            <div id="tab_hitl" class="card admin-panel hidden" data-module="verbali">
+                <div class="card-header">
+                    <div>
+                        <h2>⚡ Coda Azioni HITL</h2>
+                        <span class="text-muted small-text">Approva, modifica, verifica lo slot calendario o rigenera con AI le azioni provenienti da verbali, documenti clienti e chat.</span>
+                    </div>
+                    <button id="btn_refresh_hitl" class="btn btn-sm" type="button">Aggiorna</button>
+                </div>
+                <div class="subpage-toolbar">
+                    <span class="text-muted small-text">Filtra le azioni operative per stato, categoria o origine.</span>
+                    <div class="toolbar-inline">
+                        <select id="filtro_azioni_stato" class="select-compact" aria-label="Filtra azioni per stato">
+                            <option value="ATTIVE">Da confermare / Attenzione</option>
+                            <option value="TUTTE">Tutte le azioni</option>
+                            <option value="ESEGUITA">Solo eseguite</option>
+                            <option value="RIFIUTATA">Solo rifiutate</option>
+                        </select>
+                        <select id="filtro_azioni_tipo" class="select-compact" aria-label="Filtra azioni per tipo">
+                            <option value="TUTTI">Tutti i tipi</option>
+                            <option value="RIUNIONE">Riunioni</option>
+                            <option value="EMAIL">Email</option>
+                            <option value="TICKET">Ticket</option>
+                            <option value="FATTURA">Fatture</option>
+                            <option value="CATALOGO">Catalogo</option>
+                            <option value="DOCUMENTO">Documenti</option>
+                        </select>
+                        <select id="filtro_azioni_origine" class="select-compact" aria-label="Filtra azioni per origine">
+                            <option value="TUTTE">Tutte le origini</option>
+                            <option value="VERBALI">Solo Verbali</option>
+                            <option value="PORTALE">Solo Portale Clienti</option>
+                            <option value="CHAT">Solo Chat Interna</option>
+                        </select>
+                    </div>
+                </div>
+                <div id="lista_verbali" class="verbali-stack"></div>
+            </div>
+
+            <!-- TAB DEDICATO: VERBALI DI RIUNIONE -->
             <div id="tab_verbali" class="card admin-panel hidden" data-module="verbali">
                 <div class="card-header">
                     <div class="toolbar-inline">
-                        <h2>Workspace Verbali & HITL</h2>
-                        <select id="verbali_subview_select" class="select-subview" aria-label="Sotto-pagina Verbali">
-                            <option value="sub_verbali_coda">⚡ Coda Azioni HITL</option>
-                            <option value="sub_verbali_nuovo">➕ Acquisisci Nuovo Verbale</option>
+                        <h2>📝 Verbali di Riunione</h2>
+                        <select id="verbali_subview_select" class="select-subview" aria-label="Vista Verbali">
                             <option value="sub_verbali_archivio">📚 Archivio Verbali & Riepiloghi</option>
+                            <option value="sub_verbali_nuovo">➕ Acquisisci Nuovo Verbale</option>
                         </select>
                     </div>
                     <button id="btn_refresh_verbali" class="btn btn-sm" type="button">Aggiorna</button>
                 </div>
 
-                <!-- SOTTO-PAGINA 1: CODA AZIONI HITL -->
-                <div id="sub_verbali_coda" class="verbali-subpage">
-                    <div class="subpage-toolbar">
-                        <span class="text-muted small-text">Approva, modifica manualmente, verifica lo slot calendario o rigenera con AI le azioni estratte dai verbali.</span>
-                        <div class="toolbar-inline">
-                            <select id="filtro_azioni_stato" class="select-compact" aria-label="Filtra azioni per stato">
-                                <option value="ATTIVE">Da confermare / Attenzione</option>
-                                <option value="TUTTE">Tutte le azioni</option>
-                                <option value="ESEGUITA">Solo eseguite</option>
-                                <option value="RIFIUTATA">Solo rifiutate</option>
-                            </select>
-                            <select id="filtro_azioni_tipo" class="select-compact" aria-label="Filtra azioni per tipo">
-                                <option value="TUTTI">Tutti i tipi</option>
-                                <option value="RIUNIONE">Riunioni</option>
-                                <option value="EMAIL">Email</option>
-                                <option value="TICKET">Ticket</option>
-                                <option value="FATTURA">Fatture</option>
-                                <option value="CATALOGO">Catalogo</option>
-                                <option value="DOCUMENTO">Documenti</option>
-                            </select>
-                        </div>
-                    </div>
-                    <div id="lista_verbali" class="verbali-stack"></div>
-                </div>
-
-                <!-- SOTTO-PAGINA 2: ACQUISISCI NUOVO VERBALE -->
-                <div id="sub_verbali_nuovo" class="verbali-subpage hidden">
-                    <div class="upload-zone">
-                        <h3 class="small-heading">Carica un documento di riunione (.pdf, .docx, .txt, .md)</h3>
-                        <div class="form-row form-row-last">
-                            <input type="file" id="verbale_file" accept=".pdf,.docx,.txt,.md">
-                            <button id="btn_upload_verbale" class="btn btn-primary btn-sm btn-shrink" type="button">Carica & Analizza File</button>
-                        </div>
-                    </div>
-
-                    <div class="spacing-top-md">
-                        <h3 class="small-heading">Oppure incolla appunti / trascrizione riunione</h3>
-                        <div class="form-row">
-                            <textarea id="verbale_testo" rows="7" placeholder="Incolla qui il verbale della riunione. L'AI estrarrà automaticamente riunioni da fissare, email da inviare, ticket e fatture assegnandoli ai reparti competenti..."></textarea>
-                        </div>
-                        <button id="btn_analizza_verbale" class="btn btn-primary" type="button">Analizza Verbale con AI</button>
-                    </div>
-                </div>
-
-                <!-- SOTTO-PAGINA 3: ARCHIVIO VERBALI & RIEPILOGHI -->
-                <div id="sub_verbali_archivio" class="verbali-subpage hidden">
+                <!-- SOTTO-PAGINA 1: ARCHIVIO VERBALI & RIEPILOGHI -->
+                <div id="sub_verbali_archivio" class="verbali-subpage">
                     <div class="subpage-toolbar">
                         <span class="text-muted small-text">Consulta i verbali archiviati, i riepiloghi generati dall'AI e il testo originale.</span>
                         <input type="text" id="filtro_verbali" placeholder="Cerca per titolo, fonte o autore..." class="input-compact">
@@ -661,6 +671,26 @@
                         <pre id="anteprima_testo" class="preview-content"></pre>
                     </div>
                 </div>
+
+                <!-- SOTTO-PAGINA 2: ACQUISISCI NUOVO VERBALE -->
+                <div id="sub_verbali_nuovo" class="verbali-subpage hidden">
+                    <div id="verbale_job_status" class="summary-callout hidden"></div>
+                    <div class="upload-zone">
+                        <h3 class="small-heading">Carica un documento di riunione (.pdf, .docx, .txt, .md)</h3>
+                        <div class="form-row form-row-last">
+                            <input type="file" id="verbale_file" accept=".pdf,.docx,.txt,.md">
+                            <button id="btn_upload_verbale" class="btn btn-primary btn-sm btn-shrink" type="button">Carica & Analizza File</button>
+                        </div>
+                    </div>
+
+                    <div class="spacing-top-md">
+                        <h3 class="small-heading">Oppure incolla appunti / trascrizione riunione</h3>
+                        <div class="form-row">
+                            <textarea id="verbale_testo" rows="7" placeholder="Incolla qui il verbale della riunione. L'AI estrarrà automaticamente riunioni da fissare, email da inviare, ticket e fatture inviandoli nella Coda HITL..."></textarea>
+                        </div>
+                        <button id="btn_analizza_verbale" class="btn btn-primary" type="button">Analizza Verbale con AI</button>
+                    </div>
+                </div>
             </div>
 
             <!-- TAB CHAT INTERNA -->
@@ -671,20 +701,21 @@
                         <span class="text-muted small-text">Streaming real-time, chat colloquiale o operativa, RAG ibrido con citazioni, Vision e 7 agenti peer-to-peer</span>
                     </div>
                     <div class="toolbar-inline">
+                        <span id="chat_scope_badge" class="badge role-badge" title="Aree di competenza autorizzate per questa chat">🎯 Ambito: —</span>
                         <div id="admin_chat_mode" class="mode-switch" role="group" aria-label="Modalità chat interna">
                             <button class="mode-btn active" type="button" data-mode="auto" title="Sceglie automaticamente tra chat colloquiale e agenti operativi">✨ Auto</button>
                             <button class="mode-btn" type="button" data-mode="colloquiale" title="Chat libera, brainstorming e scrittura testi senza vincoli operativi">💬 Colloquiale</button>
-                            <button class="mode-btn" type="button" data-mode="operativa" title="Forza RAG ibrido, 7 agenti specialistici e proposte HITL">🤖 Operativa</button>
+                            <button class="mode-btn" type="button" data-mode="operativa" title="Forza RAG ibrido, agenti autorizzati e proposte HITL">🤖 Operativa</button>
                         </div>
                         <button id="btn_refresh_chat_storico" class="btn btn-sm" type="button">🔄 Storico</button>
                     </div>
                 </div>
                 <div class="chips">
                     <button class="btn btn-sm chip-chat" data-q="Ciao! Aiutami a preparare una bozza di risposta cortese per un cliente che chiede tempi di attivazione." data-chip-mode="colloquiale" type="button">💬 Bozza colloquiale</button>
-                    <button class="btn btn-sm chip-chat" data-q="Quali ticket di assistenza sono ancora aperti o critici?" data-chip-mode="operativa" type="button">🛠️ Ticket aperti</button>
-                    <button class="btn btn-sm chip-chat" data-q="Quali fatture risultano ancora da pagare?" data-chip-mode="operativa" type="button">💰 Fatture aperte</button>
-                    <button class="btn btn-sm chip-chat" data-q="Analizza lo stato sicurezza Mini-SIEM, sessioni attive e verifica eventuali rischi GDPR." data-chip-mode="operativa" type="button">🛡️ Audit SOC & GDPR</button>
-                    <button class="btn btn-sm chip-chat" data-q="Fai un riepilogo operativo tra ticket attivi e azioni HITL da confermare nei verbali." data-chip-mode="operativa" type="button">📋 Stato Operativo</button>
+                    <button class="btn btn-sm chip-chat" data-module="ticket" data-q="Quali ticket di assistenza sono ancora aperti o critici?" data-chip-mode="operativa" type="button">🛠️ Ticket aperti</button>
+                    <button class="btn btn-sm chip-chat" data-module="fatture" data-q="Quali fatture risultano ancora da pagare?" data-chip-mode="operativa" type="button">💰 Fatture aperte</button>
+                    <button class="btn btn-sm chip-chat" data-module="security_siem" data-q="Analizza lo stato sicurezza Mini-SIEM, sessioni attive e verifica eventuali rischi GDPR." data-chip-mode="operativa" type="button">🛡️ Audit SOC & GDPR</button>
+                    <button class="btn btn-sm chip-chat" data-module="verbali" data-q="Fai un riepilogo operativo delle azioni HITL da confermare nei verbali del mio reparto." data-chip-mode="operativa" type="button">📋 Stato Operativo</button>
                 </div>
                 <div id="chat_box" class="chat-box" aria-live="polite"></div>
                 <div id="chat_file_chip" class="file-chip-bar hidden"></div>
@@ -890,6 +921,6 @@
     <!-- TOAST NOTIFICATIONS -->
     <div id="toast_container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
-    <script type="module" src="/static/js/main.js"></script>
+    <script type="module" src="/static/js/main.js?v=20261215d"></script>
 </body>
 </html>

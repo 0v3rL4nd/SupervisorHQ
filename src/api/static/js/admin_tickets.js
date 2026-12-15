@@ -106,6 +106,8 @@ export function renderTicket() {
         bEdit.className = 'btn btn-sm';
         bEdit.textContent = 'Modifica';
         bEdit.onclick = async () => {
+            const nuovaEmail = prompt('Email cliente destinatario:', t.email_cliente || '');
+            if (nuovaEmail === null) return;
             const nuovoProblema = prompt('Descrizione problema:', t.problema);
             if (nuovoProblema === null) return;
             const nuovaPrio = prompt('Priorità (BASSA, MEDIA, ALTA, CRITICA):', prio);
@@ -113,7 +115,11 @@ export function renderTicket() {
             try {
                 await apiFetch(`/api/v1/amministrazione/ticket/${encodeURIComponent(t.codice_ticket)}`, {
                     method: 'PUT',
-                    body: JSON.stringify({ problema: nuovoProblema.trim(), priorita: nuovaPrio.trim().toUpperCase() }),
+                    body: JSON.stringify({
+                        email_cliente: nuovaEmail.trim() || undefined,
+                        problema: nuovoProblema.trim(),
+                        priorita: nuovaPrio.trim().toUpperCase(),
+                    }),
                 }, true);
                 await caricaTicket();
             } catch (err) {
@@ -154,6 +160,26 @@ function renderBozzaTicket(container, rowEl, ticket, bozza) {
     const diag = document.createElement('div');
     diag.className = 'ticket-diag-box';
     diag.textContent = `DIAGNOSI:\n${bozza.diagnosi || '-'}\n\nPIANO D'AZIONE:\n${bozza.piano_azione || '-'}`;
+
+    const emailCurr = String(ticket.email_cliente || '').trim().toLowerCase();
+    const sembraInterna = !emailCurr.includes('@') || emailCurr.endsWith('@supervisorhq.local') || emailCurr.endsWith('@azienda.it');
+
+    const destWrap = document.createElement('div');
+    destWrap.className = 'inline-field';
+    const destLbl = document.createElement('label');
+    destLbl.className = 'small-text text-muted';
+    destLbl.textContent = 'Email destinatario cliente (verifica prima di inviare):';
+    const inDest = document.createElement('input');
+    inDest.type = 'email';
+    inDest.value = ticket.email_cliente || '';
+    inDest.placeholder = 'es. cliente@azienda-esterna.it';
+    destWrap.append(destLbl, inDest);
+    if (sembraInterna) {
+        const warn = document.createElement('div');
+        warn.className = 'small-text text-err';
+        warn.textContent = '⚠️ Attenzione: questo indirizzo sembra interno/operatore. Inserisci l\'email reale del cliente prima di inviare.';
+        destWrap.appendChild(warn);
+    }
 
     const inOgg = document.createElement('input');
     inOgg.type = 'text';
@@ -218,6 +244,10 @@ function renderBozzaTicket(container, rowEl, ticket, bozza) {
     bCommit.className = 'btn btn-success btn-sm';
     bCommit.textContent = 'Committa & Invia al Cliente';
     bCommit.onclick = async () => {
+        const destEmail = inDest.value.trim();
+        if (!destEmail || !destEmail.includes('@')) {
+            return alert('Inserisci un indirizzo email cliente valido prima di inviare.');
+        }
         bCommit.disabled = true;
         bCommit.textContent = 'Invio...';
         try {
@@ -230,6 +260,7 @@ function renderBozzaTicket(container, rowEl, ticket, bozza) {
                         risposta_cliente: inRisp.value.trim(),
                         nuovo_stato: selStato.value,
                         invia_email_cliente: true,
+                        email_destinatario: destEmail,
                     }),
                 },
                 true
@@ -252,7 +283,7 @@ function renderBozzaTicket(container, rowEl, ticket, bozza) {
     if (haTool('approva_risoluzione_ticket')) btnRow.append(bCommit);
     btnRow.append(bClose);
 
-    box.append(diag, inOgg, inRisp, selStato, inPrompt, btnRow);
+    box.append(diag, destWrap, inOgg, inRisp, selStato, inPrompt, btnRow);
     container.appendChild(box);
 }
 

@@ -28,6 +28,14 @@ JWT_SECRET_KEY: str = (
 )
 JWT_ALGORITHM: str = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
+REFRESH_TOKEN_EXPIRE_DAYS: int = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
+COOKIE_SECURE: bool = os.getenv("COOKIE_SECURE", "0").strip().lower() in {"1", "true", "yes"}
+COOKIE_SAMESITE: str = os.getenv("COOKIE_SAMESITE", "lax").strip().lower() or "lax"
+ACCESS_COOKIE_NAME: str = "shq_access_token"
+REFRESH_COOKIE_NAME: str = "shq_refresh_token"
+PORTAL_SESSION_COOKIE_NAME: str = "shq_portal_session"
+PORTAL_OTP_TTL_SECONDS: int = int(os.getenv("PORTAL_OTP_TTL_SECONDS", "600"))
+PORTAL_SESSION_TTL_SECONDS: int = int(os.getenv("PORTAL_SESSION_TTL_SECONDS", "7200"))
 
 MAX_FAILED_ATTEMPTS: int = int(os.getenv("MAX_FAILED_ATTEMPTS", "5"))
 LOCKOUT_MINUTES: int = int(os.getenv("LOCKOUT_MINUTES", "15"))

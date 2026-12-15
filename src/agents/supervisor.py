@@ -5,6 +5,7 @@ import logging
 from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 
+from src.agents.common import parse_structured_json
 from src.core.db import registra_evento_sicurezza
 from src.core.llm_router import genera_risposta_llm
 from src.core.security import analizza_sicurezza_testo, ispeziona_output_dlp
@@ -152,14 +153,14 @@ def nodo_segreteria_smistamento(state: PraticaUfficioState) -> dict:
 
     risp = genera_risposta_llm(
         prompt=prompt,
-        complexity="low",
+        complexity="auto",
         json_mode=True,
         caller="supervisor_smistamento",
         username=mittente,
     )
 
     try:
-        piano_validato = PianoCollaborativoSupervisore.model_validate_json(risp.content)
+        piano_validato = parse_structured_json(risp.content, PianoCollaborativoSupervisore)
         decisione_base = DecisioneSupervisore(
             ragionamento=piano_validato.ragionamento,
             prossimo_reparto=piano_validato.prossimo_reparto,
@@ -280,7 +281,7 @@ def nodo_segreteria_risposta(state: PraticaUfficioState) -> dict:
 
     risp = genera_risposta_llm(
         prompt=prompt,
-        complexity="high",
+        complexity="auto",
         json_mode=False,
         caller="supervisor_risposta",
         username=mittente,

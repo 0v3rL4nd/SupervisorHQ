@@ -37,6 +37,20 @@ def _assicura_tabelle_soc(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS refresh_tokens (
+            token_hash TEXT PRIMARY KEY,
+            family_id TEXT NOT NULL,
+            username TEXT NOT NULL,
+            ip_address TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            replaced_by_hash TEXT
+        )
+        """
+    )
 
 
 # ==============================================================================
@@ -434,3 +448,98 @@ def lista_account_bloccati() -> list[dict[str, Any]]:
             item["locked_until_display"] = locked_display
             risultati.append(item)
         return risultati
+
+
+# ==============================================================================
+# REFRESH TOKENS WITH ROTATION & REUSE DETECTION
+# ==============================================================================
+def salva_refresh_token(
+    token_hash: str,
+    family_id: str,
+    username: str,
+    ip_address: str,
+    expires_at_iso: str,
+) -> None:
+    """Persist a hashed refresh token bound to a rotation family."""
+    now_str = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
+    with db_conn.get_connection() as conn:
+        _assicura_tabelle_soc(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO refresh_tokens
+                (token_hash, family_id, username, ip_address, created_at, expires_at, revoked, replaced_by_hash)
+            VALUES (?, ?, ?, ?, ?, ?, 0, NULL)
+            """,
+            (token_hash, family_id, username, ip_address or "unknown", now_str, expires_at_iso),
+        )
+        conn.commit()
+
+
+def ottieni_refresh_token(token_hash: str) -> Optional[dict[str, Any]]:
+    """Fetch a hashed refresh token record from SQLite."""
+    with db_conn.get_connection() as conn:
+        _assicura_tabelle_soc(conn)
+        row = conn.execute(
+            """
+            SELECT token_hash, family_id, username, ip_address, created_at, expires_at, revoked, replaced_by_hash
+            FROM refresh_tokens
+            WHERE token_hash = ?
+            """,
+            (token_hash,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def ruota_refresh_token_db(
+    old_token_hash: str,
+    new_token_hash: str,
+    family_id: str,
+    username: str,
+    ip_address: str,
+    new_expires_at_iso: str,
+) -> None:
+    """Atomically revoke old refresh token and store its rotated successor in the same family."""
+    now_str = datetime.now(TZ_ROME).strftime("%Y-%m-%d %H:%M:%S")
+    with db_conn.get_connection() as conn:
+        _assicura_tabelle_soc(conn)
+        conn.execute(
+            """
+            UPDATE refresh_tokens
+            SET revoked = 1, replaced_by_hash = ?
+            WHERE token_hash = ?
+            """,
+            (new_token_hash, old_token_hash),
+        )
+        conn.execute(
+            """
+            INSERT INTO refresh_tokens
+                (token_hash, family_id, username, ip_address, created_at, expires_at, revoked, replaced_by_hash)
+            VALUES (?, ?, ?, ?, ?, ?, 0, NULL)
+            """,
+            (new_token_hash, family_id, username, ip_address or "unknown", now_str, new_expires_at_iso),
+        )
+        conn.commit()
+
+
+def revoca_famiglia_refresh_tokens(family_id: str) -> int:
+    """Revoke every refresh token in a family (triggered on replay/reuse detection)."""
+    with db_conn.get_connection() as conn:
+        _assicura_tabelle_soc(conn)
+        cur = conn.execute(
+            "UPDATE refresh_tokens SET revoked = 1 WHERE family_id = ? AND revoked = 0",
+            (family_id,),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)
+
+
+def revoca_refresh_tokens_utente(username: str) -> int:
+    """Revoke all active refresh tokens belonging to `username` (on logout or SOC action)."""
+    with db_conn.get_connection() as conn:
+        _assicura_tabelle_soc(conn)
+        cur = conn.execute(
+            "UPDATE refresh_tokens SET revoked = 1 WHERE LOWER(username) = LOWER(?) AND revoked = 0",
+            (username,),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)

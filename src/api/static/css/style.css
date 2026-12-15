@@ -245,6 +245,12 @@ body {
     grid-template-columns: 256px 1fr;
     min-height: calc(100vh - 62px);
 }
+.app-shell.sidebar-collapsed {
+    grid-template-columns: 1fr;
+}
+.app-shell.sidebar-collapsed .sidebar {
+    display: none;
+}
 
 .sidebar {
     background: var(--sidebar-bg);
@@ -295,6 +301,13 @@ body {
     font-weight: 600;
     box-shadow: 0 4px 14px rgba(124, 58, 237, 0.35);
 }
+.sidebar-pill-count {
+    margin-left: auto;
+    font-size: 0.7rem;
+    padding: 2px 7px;
+    min-width: 20px;
+    text-align: center;
+}
 
 .sidebar-footer {
     margin-top: auto;
@@ -332,7 +345,11 @@ body {
 .topbar-left { display: flex; align-items: center; gap: 12px; }
 .topbar-title { font-size: 1.48rem; font-weight: 800; letter-spacing: -0.025em; }
 .topbar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.mobile-menu-btn { display: none; }
+.mobile-menu-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
 
 /* ================= BENTO GRID KPI & GRAFICI ================= */
 .bento-grid {
@@ -1100,6 +1117,16 @@ tbody tr:hover { background: var(--surface-hover); }
 .client-kpi-row {
     display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px;
 }
+.otp-verify-box {
+    background: var(--surface-2);
+    border: 1px dashed var(--accent-border);
+    border-radius: 12px;
+    padding: 12px 14px;
+    margin-bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
 .client-kpi-pill {
     background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
     padding: 9px 8px; text-align: center;
@@ -1208,16 +1235,20 @@ tbody tr:hover { background: var(--surface-hover); }
 
 /* ================= RESPONSIVE ================= */
 @media (max-width: 960px) {
-    .app-shell, .client-split-grid { grid-template-columns: 1fr; }
+    .app-shell, .app-shell.sidebar-collapsed, .client-split-grid { grid-template-columns: 1fr; }
     .mobile-menu-btn { display: inline-flex; }
-    .sidebar {
+    .sidebar,
+    .app-shell.sidebar-collapsed .sidebar {
         position: static;
         height: auto;
         border-right: none;
         border-bottom: 1px solid var(--border);
         display: none;
     }
-    .sidebar.sidebar-open { display: flex; }
+    .sidebar.sidebar-open,
+    .app-shell.sidebar-collapsed .sidebar.sidebar-open {
+        display: flex;
+    }
     .app-main { padding: 18px 16px 32px; }
     .navbar { padding: 0 14px; }
     .client-hero { padding: 20px; }

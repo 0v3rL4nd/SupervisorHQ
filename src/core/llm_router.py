@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -12,12 +13,49 @@ import ollama
 
 from src.core.db import registra_evento_sicurezza
 
-TaskComplexity = Literal["low", "medium", "high"]
+ResolvedTier = Literal["low", "medium", "high", "vision"]
+TaskComplexity = Literal["auto", "low", "medium", "high", "vision"]
+
+# Default local Ollama models chosen per task difficulty tier
+DEFAULT_MODEL_LOW = "qwen2.5:3b"
+DEFAULT_MODEL_MEDIUM = "qwen2.5:7b"
+DEFAULT_MODEL_HIGH = "qwen2.5:14b"
+DEFAULT_MODEL_VISION = "qwen2.5vl:7b"
+DEFAULT_VISION_FALLBACK = "gemma3:latest"
+
+_HIGH_COMPLEXITY_CALLERS = frozenset({
+    "synthesizer_multi_agente",
+    "agente_sicurezza",
+    "agente_compliance",
+})
+
+_LIGHTWEIGHT_CALLERS = frozenset({
+    "chat_dipendente_colloquiale",
+    "portal_chat_colloquiale",
+    "inbox_bozza_triage",
+    "minutes_arricchisci_email",
+    "minutes_revisione_documento",
+    "chat_hitl_extractor",
+    "portal_doc_action_extractor",
+    "supervisor_router",
+    "supervisor_peer_planner",
+})
+
+_HIGH_REASONING_RE = re.compile(
+    r"\b(?:"
+    r"audit|gdpr|siem|compliance|policy\s+matrix|violazion\w*|"
+    r"bilancio|cash\s*flow|strategi\w*|contratt\w*|legal\w*|"
+    r"architettur\w*|confronta|diagnosi|piano\s+d['’]?azione|"
+    r"multi-?agente|blackboard|sintesi\s+esecutiva|rischio\s+alto|"
+    r"root\s+cause|incident\s+response"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
 class LLMRouteConfig:
-    complexity: TaskComplexity
+    complexity: ResolvedTier
     provider: str
     model: str
     temperature: float
@@ -30,28 +68,119 @@ class LLMResponse:
     content: str
     provider: str
     model: str
-    complexity: TaskComplexity
+    complexity: ResolvedTier
     latency_ms: int
     prompt_tokens: int = 0
     completion_tokens: int = 0
     fallback_used: bool = False
+    difficulty_score: int = -1
+    routing_reason: str = "explicit"
 
 
 def _default_model() -> str:
-    return os.getenv("OLLAMA_MODEL", "qwen2.5:14b").strip() or "qwen2.5:14b"
+    return os.getenv("OLLAMA_MODEL", DEFAULT_MODEL_HIGH).strip() or DEFAULT_MODEL_HIGH
+
+
+def _default_vision_fallback() -> str:
+    return os.getenv("OLLAMA_VISION_FALLBACK", DEFAULT_VISION_FALLBACK).strip() or DEFAULT_VISION_FALLBACK
+
+
+def stima_difficolta_task(
+    messages: list[dict[str, str]],
+    *,
+    json_mode: bool = False,
+    images_b64: Optional[list[tuple[str, str]]] = None,
+    caller: str = "system",
+    requested_complexity: TaskComplexity = "auto",
+) -> tuple[ResolvedTier, int, str]:
+    """
+    Dynamically estimate the optimal model tier (`low`, `medium`, `high`, `vision`)
+    for any task based on multimodal attachments, prompt volume, structured JSON output,
+    conversation depth, reasoning keywords, and caller profile.
+
+    Explicit tiers (`low`, `medium`, `high`, `vision`) are honored deterministically;
+    `auto` dynamically selects the best model for the task's real difficulty.
+    """
+    req = (requested_complexity or "auto").strip().lower()
+    if req in {"low", "medium", "high", "vision"}:
+        return req, -1, "explicit"  # type: ignore[return-value]
+
+    if images_b64:
+        return "vision", 80, "multimodal_image"
+
+    caller_norm = (caller or "").strip().lower()
+    full_text = "\n".join(str(m.get("content") or "") for m in messages)
+    total_chars = len(full_text)
+    user_text = "\n".join(str(m.get("content") or "") for m in messages if m.get("role") == "user")
+
+    score = 0
+    reasons: list[str] = []
+
+    if total_chars < 1400:
+        score += 10
+        reasons.append(f"short({total_chars}c)")
+    elif total_chars < 3800:
+        score += 30
+        reasons.append(f"medium({total_chars}c)")
+    elif total_chars < 7500:
+        score += 50
+        reasons.append(f"long({total_chars}c)")
+    else:
+        score += 70
+        reasons.append(f"very_long({total_chars}c)")
+
+    if json_mode:
+        score += 15
+        reasons.append("json")
+
+    if len(messages) >= 6:
+        score += 10
+        reasons.append("multi_turn")
+
+    reasoning_hits = _HIGH_REASONING_RE.findall(user_text or full_text)
+    if reasoning_hits:
+        bonus = 30 if len(reasoning_hits) >= 2 else 22
+        score += bonus
+        reasons.append(f"reasoning({len(reasoning_hits)})")
+
+    if caller_norm in _HIGH_COMPLEXITY_CALLERS:
+        score += 25
+        reasons.append(f"caller_high({caller_norm})")
+    elif caller_norm in _LIGHTWEIGHT_CALLERS:
+        score -= 15
+        reasons.append(f"caller_fast({caller_norm})")
+
+    score = max(0, min(100, score))
+    if score < 32:
+        tier: ResolvedTier = "low"
+    elif score < 68:
+        tier = "medium"
+    else:
+        tier = "high"
+
+    return tier, score, ",".join(reasons) or "auto"
 
 
 def risolvi_configurazione_rotta(complexity: TaskComplexity = "medium") -> LLMRouteConfig:
     """
     Risolve provider, modello e parametri in base alla complessità del task
-    leggendo le variabili d'ambiente con fallback sicuro su Ollama locale.
+    leggendo le variabili d'ambiente con default locali bilanciati per fascia:
+    - low    -> qwen2.5:3b   (veloce: chat colloquiale, triage, estrazioni brevi)
+    - medium -> qwen2.5:7b   (bilanciato: verbali standard, agenti, ticket, portale)
+    - high   -> qwen2.5:14b  (profondo: sintesi multi-agente, SOC/GDPR, verbali lunghi)
+    - vision -> qwen2.5vl:7b (multimodale: screenshot, foto documenti/fatture)
     """
-    base_model = _default_model()
-    tier = complexity.lower().strip()
+    tier = (complexity or "medium").lower().strip()
+    if tier == "auto":
+        tier = "medium"
 
     if tier == "low":
         provider = os.getenv("LLM_PROVIDER_LOW", os.getenv("LLM_PROVIDER", "ollama")).strip().lower()
-        model = os.getenv("LLM_MODEL_LOW", os.getenv("OLLAMA_MODEL_LOW", base_model)).strip() or base_model
+        model = (
+            os.getenv("LLM_MODEL_LOW")
+            or os.getenv("OLLAMA_MODEL_LOW")
+            or DEFAULT_MODEL_LOW
+        ).strip()
         return LLMRouteConfig(
             complexity="low",
             provider=provider,
@@ -61,20 +190,44 @@ def risolvi_configurazione_rotta(complexity: TaskComplexity = "medium") -> LLMRo
             timeout_sec=float(os.getenv("LLM_TIMEOUT_LOW", "30")),
         )
 
+    if tier == "vision":
+        provider = os.getenv("LLM_PROVIDER_VISION", os.getenv("LLM_PROVIDER", "ollama")).strip().lower()
+        model = (
+            os.getenv("LLM_MODEL_VISION")
+            or os.getenv("OLLAMA_MODEL_VISION")
+            or DEFAULT_MODEL_VISION
+        ).strip()
+        return LLMRouteConfig(
+            complexity="vision",
+            provider=provider,
+            model=model,
+            temperature=float(os.getenv("LLM_TEMP_VISION", "0.15")),
+            num_ctx=int(os.getenv("LLM_CTX_VISION", "8192")),
+            timeout_sec=float(os.getenv("LLM_TIMEOUT_VISION", "90")),
+        )
+
     if tier == "high":
         provider = os.getenv("LLM_PROVIDER_HIGH", os.getenv("LLM_PROVIDER", "ollama")).strip().lower()
-        model = os.getenv("LLM_MODEL_HIGH", os.getenv("OLLAMA_MODEL_HIGH", base_model)).strip() or base_model
+        model = (
+            os.getenv("LLM_MODEL_HIGH")
+            or os.getenv("OLLAMA_MODEL_HIGH")
+            or _default_model()
+        ).strip()
         return LLMRouteConfig(
             complexity="high",
             provider=provider,
             model=model,
             temperature=float(os.getenv("LLM_TEMP_HIGH", "0.25")),
             num_ctx=int(os.getenv("LLM_CTX_HIGH", "8192")),
-            timeout_sec=float(os.getenv("LLM_TIMEOUT_HIGH", "90")),
+            timeout_sec=float(os.getenv("LLM_TIMEOUT_HIGH", "120")),
         )
 
     provider = os.getenv("LLM_PROVIDER_MEDIUM", os.getenv("LLM_PROVIDER", "ollama")).strip().lower()
-    model = os.getenv("LLM_MODEL_MEDIUM", os.getenv("OLLAMA_MODEL_MEDIUM", base_model)).strip() or base_model
+    model = (
+        os.getenv("LLM_MODEL_MEDIUM")
+        or os.getenv("OLLAMA_MODEL_MEDIUM")
+        or DEFAULT_MODEL_MEDIUM
+    ).strip()
     return LLMRouteConfig(
         complexity="medium",
         provider=provider,
@@ -453,12 +606,25 @@ def _prepare_messages(
     return msg_list
 
 
+def _fallback_models_for_route(cfg: LLMRouteConfig) -> list[str]:
+    """Return ordered local Ollama fallback models when the primary model is unavailable or not yet pulled."""
+    candidates: list[str] = []
+    if cfg.complexity == "vision":
+        candidates.append(_default_vision_fallback())
+    candidates.append(_default_model())
+    out: list[str] = []
+    for m in candidates:
+        if m and m not in out and not (cfg.provider == "ollama" and cfg.model == m):
+            out.append(m)
+    return out
+
+
 def genera_risposta_llm(
     *,
     prompt: Optional[str] = None,
     messages: Optional[list[dict[str, str]]] = None,
     system_prompt: Optional[str] = None,
-    complexity: TaskComplexity = "medium",
+    complexity: TaskComplexity = "auto",
     json_mode: bool = False,
     images_b64: Optional[list[tuple[str, str]]] = None,
     caller: str = "system",
@@ -467,13 +633,20 @@ def genera_risposta_llm(
 ) -> LLMResponse:
     """
     Factory/Router centrale per tutte le chiamate LLM:
-    - Instrada automaticamente su provider/modello configurato per `complexity` ('low', 'medium', 'high').
+    - Quando `complexity='auto'`, stima dinamicamente la difficoltà del task (`low`, `medium`, `high`, `vision`).
     - Supporta input multimodale Vision (`images_b64`) su Ollama, Gemini e OpenAI-compatible.
-    - Se il provider primario fallisce (es. API key assente o rete down), esegue fallback su Ollama locale.
-    - Registra modello, latenza (ms) e token nel Mini-SIEM per benchmarking e audit.
+    - Se il modello/provider primario fallisce (es. non ancora scaricato o API key assente), esegue fallback su Ollama locale.
+    - Registra modello, fascia dinamica, latenza (ms) e token nel Mini-SIEM per benchmarking e audit.
     """
     msg_list = _prepare_messages(prompt, messages, system_prompt)
-    cfg = risolvi_configurazione_rotta(complexity)
+    resolved_tier, diff_score, routing_reason = stima_difficolta_task(
+        msg_list,
+        json_mode=json_mode,
+        images_b64=images_b64,
+        caller=caller,
+        requested_complexity=complexity,
+    )
+    cfg = risolvi_configurazione_rotta(resolved_tier)
     t0 = time.perf_counter()
     fallback_used = False
     used_provider = cfg.provider
@@ -482,55 +655,68 @@ def genera_risposta_llm(
     try:
         text, p_tok, c_tok = _esegui_su_provider(cfg, msg_list, json_mode=json_mode, images_b64=images_b64)
     except Exception as primary_err:
-        fallback_model = _default_model()
-        if cfg.provider == "ollama" and cfg.model == fallback_model:
+        fallbacks = _fallback_models_for_route(cfg)
+        if not fallbacks:
             if log_telemetry:
                 registra_evento_sicurezza(
                     modulo="LLM_ROUTER",
                     livello_rischio="MEDIO",
                     azione="LLM_CALL_ERROR",
-                    dettaglio=f"Caller={caller} | Tier={complexity} | Modello={cfg.model} | Errore: {primary_err}",
+                    dettaglio=f"Caller={caller} | Tier={resolved_tier} | Modello={cfg.model} | Errore: {primary_err}",
                     utente_o_mittente=username,
                     contesto=caller,
                 )
             raise
 
-        fallback_cfg = LLMRouteConfig(
-            complexity=cfg.complexity,
-            provider="ollama",
-            model=fallback_model,
-            temperature=cfg.temperature,
-            num_ctx=cfg.num_ctx,
-            timeout_sec=cfg.timeout_sec,
-        )
-        fallback_used = True
-        used_provider = "ollama"
-        used_model = fallback_model
-
-        if log_telemetry:
-            registra_evento_sicurezza(
-                modulo="LLM_ROUTER",
-                livello_rischio="MEDIO",
-                azione="LLM_FALLBACK",
-                dettaglio=(
-                    f"Caller={caller} | Fallback da {cfg.provider}:{cfg.model} a ollama:{fallback_model} "
-                    f"per errore: {primary_err}"
-                ),
-                utente_o_mittente=username,
-                contesto=caller,
+        last_err: Exception = primary_err
+        text, p_tok, c_tok = "", 0, 0
+        succeeded = False
+        for fb_model in fallbacks:
+            fallback_cfg = LLMRouteConfig(
+                complexity=cfg.complexity,
+                provider="ollama",
+                model=fb_model,
+                temperature=cfg.temperature,
+                num_ctx=cfg.num_ctx,
+                timeout_sec=cfg.timeout_sec,
             )
+            if log_telemetry:
+                registra_evento_sicurezza(
+                    modulo="LLM_ROUTER",
+                    livello_rischio="MEDIO",
+                    azione="LLM_FALLBACK",
+                    dettaglio=(
+                        f"Caller={caller} | Fallback da {cfg.provider}:{cfg.model} a ollama:{fb_model} "
+                        f"per errore: {last_err}"
+                    ),
+                    utente_o_mittente=username,
+                    contesto=caller,
+                )
+            try:
+                text, p_tok, c_tok = _call_ollama(
+                    fallback_cfg, msg_list, json_mode=json_mode, images_b64=images_b64
+                )
+                fallback_used = True
+                used_provider = "ollama"
+                used_model = fb_model
+                succeeded = True
+                break
+            except Exception as fb_err:
+                last_err = fb_err
 
-        text, p_tok, c_tok = _call_ollama(fallback_cfg, msg_list, json_mode=json_mode, images_b64=images_b64)
+        if not succeeded:
+            raise last_err
 
     latency_ms = int((time.perf_counter() - t0) * 1000)
 
     if log_telemetry:
+        score_tag = f" | Score={diff_score}({routing_reason})" if diff_score >= 0 else ""
         registra_evento_sicurezza(
             modulo="LLM_ROUTER",
             livello_rischio="BASSO",
             azione="LLM_CALL_COMPLETED",
             dettaglio=(
-                f"Caller={caller} | Tier={complexity} | Provider={used_provider}:{used_model} "
+                f"Caller={caller} | Tier={resolved_tier}{score_tag} | Provider={used_provider}:{used_model} "
                 f"| Latency={latency_ms}ms | Tokens={p_tok}+{c_tok} | Fallback={fallback_used}"
             ),
             utente_o_mittente=username,
@@ -546,6 +732,8 @@ def genera_risposta_llm(
         prompt_tokens=p_tok,
         completion_tokens=c_tok,
         fallback_used=fallback_used,
+        difficulty_score=diff_score,
+        routing_reason=routing_reason,
     )
 
 
@@ -554,7 +742,7 @@ def genera_risposta_llm_stream(
     prompt: Optional[str] = None,
     messages: Optional[list[dict[str, str]]] = None,
     system_prompt: Optional[str] = None,
-    complexity: TaskComplexity = "medium",
+    complexity: TaskComplexity = "auto",
     json_mode: bool = False,
     images_b64: Optional[list[tuple[str, str]]] = None,
     caller: str = "system_stream",
@@ -563,11 +751,18 @@ def genera_risposta_llm_stream(
     stats_out: Optional[dict[str, Any]] = None,
 ) -> Iterator[str]:
     """
-    Streaming version of `genera_risposta_llm` yielding incremental text deltas with
-    automatic Ollama local fallback and Mini-SIEM telemetry upon completion.
+    Streaming version of `genera_risposta_llm` with dynamic difficulty routing,
+    automatic Ollama local fallback, and Mini-SIEM telemetry upon completion.
     """
     msg_list = _prepare_messages(prompt, messages, system_prompt)
-    cfg = risolvi_configurazione_rotta(complexity)
+    resolved_tier, diff_score, routing_reason = stima_difficolta_task(
+        msg_list,
+        json_mode=json_mode,
+        images_b64=images_b64,
+        caller=caller,
+        requested_complexity=complexity,
+    )
+    cfg = risolvi_configurazione_rotta(resolved_tier)
     t0 = time.perf_counter()
     fallback_used = False
     used_provider = cfg.provider
@@ -580,47 +775,60 @@ def genera_risposta_llm_stream(
             collected.append(delta)
             yield delta
     except Exception as primary_err:
-        fallback_model = _default_model()
-        if collected or (cfg.provider == "ollama" and cfg.model == fallback_model):
+        fallbacks = [] if collected else _fallback_models_for_route(cfg)
+        if not fallbacks:
             if log_telemetry:
                 registra_evento_sicurezza(
                     modulo="LLM_ROUTER",
                     livello_rischio="MEDIO",
                     azione="LLM_CALL_ERROR",
-                    dettaglio=f"Caller={caller} | Tier={complexity} | Modello={cfg.model} | Errore: {primary_err}",
+                    dettaglio=f"Caller={caller} | Tier={resolved_tier} | Modello={cfg.model} | Errore: {primary_err}",
                     utente_o_mittente=username,
                     contesto=caller,
                 )
             raise
 
-        fallback_cfg = LLMRouteConfig(
-            complexity=cfg.complexity,
-            provider="ollama",
-            model=fallback_model,
-            temperature=cfg.temperature,
-            num_ctx=cfg.num_ctx,
-            timeout_sec=cfg.timeout_sec,
-        )
-        fallback_used = True
-        used_provider = "ollama"
-        used_model = fallback_model
-
-        if log_telemetry:
-            registra_evento_sicurezza(
-                modulo="LLM_ROUTER",
-                livello_rischio="MEDIO",
-                azione="LLM_FALLBACK",
-                dettaglio=(
-                    f"Caller={caller} | Fallback stream da {cfg.provider}:{cfg.model} a ollama:{fallback_model} "
-                    f"per errore: {primary_err}"
-                ),
-                utente_o_mittente=username,
-                contesto=caller,
+        last_err: Exception = primary_err
+        succeeded = False
+        for fb_model in fallbacks:
+            fallback_cfg = LLMRouteConfig(
+                complexity=cfg.complexity,
+                provider="ollama",
+                model=fb_model,
+                temperature=cfg.temperature,
+                num_ctx=cfg.num_ctx,
+                timeout_sec=cfg.timeout_sec,
             )
+            if log_telemetry:
+                registra_evento_sicurezza(
+                    modulo="LLM_ROUTER",
+                    livello_rischio="MEDIO",
+                    azione="LLM_FALLBACK",
+                    dettaglio=(
+                        f"Caller={caller} | Fallback stream da {cfg.provider}:{cfg.model} a ollama:{fb_model} "
+                        f"per errore: {last_err}"
+                    ),
+                    utente_o_mittente=username,
+                    contesto=caller,
+                )
+            try:
+                for delta in _stream_ollama(
+                    fallback_cfg, msg_list, json_mode=json_mode, images_b64=images_b64, usage_out=usage
+                ):
+                    collected.append(delta)
+                    yield delta
+                fallback_used = True
+                used_provider = "ollama"
+                used_model = fb_model
+                succeeded = True
+                break
+            except Exception as fb_err:
+                last_err = fb_err
+                if collected:
+                    raise
 
-        for delta in _stream_ollama(fallback_cfg, msg_list, json_mode=json_mode, images_b64=images_b64, usage_out=usage):
-            collected.append(delta)
-            yield delta
+        if not succeeded:
+            raise last_err
 
     latency_ms = int((time.perf_counter() - t0) * 1000)
     full_text = "".join(collected).strip()
@@ -632,6 +840,8 @@ def genera_risposta_llm_stream(
                 "provider": used_provider,
                 "model": used_model,
                 "complexity": cfg.complexity,
+                "difficulty_score": diff_score,
+                "routing_reason": routing_reason,
                 "latency_ms": latency_ms,
                 "prompt_tokens": usage["prompt_tokens"],
                 "completion_tokens": usage["completion_tokens"],
@@ -640,12 +850,13 @@ def genera_risposta_llm_stream(
         )
 
     if log_telemetry:
+        score_tag = f" | Score={diff_score}({routing_reason})" if diff_score >= 0 else ""
         registra_evento_sicurezza(
             modulo="LLM_ROUTER",
             livello_rischio="BASSO",
             azione="LLM_CALL_COMPLETED",
             dettaglio=(
-                f"Caller={caller} | Tier={complexity} | Provider={used_provider}:{used_model} "
+                f"Caller={caller} | Tier={resolved_tier}{score_tag} | Provider={used_provider}:{used_model} "
                 f"| Latency={latency_ms}ms | Tokens={usage['prompt_tokens']}+{usage['completion_tokens']} "
                 f"| Fallback={fallback_used} | Stream=True"
             ),
@@ -655,9 +866,9 @@ def genera_risposta_llm_stream(
 
 
 def ottieni_stato_router_llm() -> dict[str, Any]:
-    """Restituisce la configurazione attiva delle tre fasce di complessità per diagnostica/API."""
+    """Restituisce la configurazione attiva delle fasce di difficoltà (low/medium/high/vision) per diagnostica/API."""
     tiers = {}
-    for tier in ("low", "medium", "high"):
+    for tier in ("low", "medium", "high", "vision"):
         c = risolvi_configurazione_rotta(tier)  # type: ignore[arg-type]
         tiers[tier] = {
             "provider": c.provider,
@@ -667,7 +878,10 @@ def ottieni_stato_router_llm() -> dict[str, Any]:
             "timeout_sec": c.timeout_sec,
         }
     return {
+        "dynamic_routing_enabled": True,
         "default_local_model": _default_model(),
+        "default_vision_fallback": _default_vision_fallback(),
+        "embed_model": os.getenv("LLM_EMBED_MODEL", "nomic-embed-text").strip() or "nomic-embed-text",
         "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
         "openai_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
         "tiers": tiers,

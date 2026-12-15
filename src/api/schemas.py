@@ -37,6 +37,15 @@ class RichiestaPratica(BaseModel):
     testo_email: str
 
 
+class PortalOtpRequest(BaseModel):
+    email: EmailStr
+
+
+class PortalOtpVerifyRequest(BaseModel):
+    email: EmailStr
+    code: str
+
+
 class RispostaPratica(BaseModel):
     status: str
     reparto_lavorazione: str
@@ -84,6 +93,7 @@ class CreaTicketAdminRequest(BaseModel):
 
 
 class AggiornaTicketRequest(BaseModel):
+    email_cliente: EmailStr | None = None
     problema: str | None = None
     priorita: str | None = None
     stato: str | None = None
@@ -99,6 +109,7 @@ class CommittaRisoluzioneTicketRequest(BaseModel):
     risposta_cliente: str
     nuovo_stato: str = "CHIUSO"
     invia_email_cliente: bool = True
+    email_destinatario: EmailStr | None = None
 
 
 # --- INBOX, INTERNAL CHAT & CRM ---

@@ -26,6 +26,7 @@ from src.api.routers import (
     tickets,
     users,
 )
+from src.core.config import ACCESS_COOKIE_NAME
 from src.core.db import inizializza_database
 from src.core.idempotency import leggi_risposta_idempotente, salva_risposta_idempotente
 from src.core.job_queue import stop_worker_job
@@ -66,7 +67,8 @@ async def gestisci_idempotency_key(request: Request, call_next):
     if not idem_key or request.method not in {"POST", "PUT"}:
         return await call_next(request)
 
-    auth_hash = hashlib.sha256((request.headers.get("Authorization") or "anon").encode("utf-8")).hexdigest()[:16]
+    auth_identity = request.headers.get("Authorization") or request.cookies.get(ACCESS_COOKIE_NAME) or "anon"
+    auth_hash = hashlib.sha256(auth_identity.encode("utf-8")).hexdigest()[:16]
     endpoint_sig = f"{request.method}:{request.url.path}:{auth_hash}"
 
     cached = leggi_risposta_idempotente(idem_key, endpoint_sig)
@@ -98,19 +100,26 @@ async def gestisci_idempotency_key(request: Request, call_next):
 
 @app.middleware("http")
 async def aggiungi_security_headers(request: Request, call_next):
-    """Attach standard OWASP HTTP security headers to all responses."""
+    """Attach hardened OWASP HTTP security headers to all responses."""
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
         "script-src 'self'; "
         "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data:; "
+        "img-src 'self' data: blob:; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'; "
         "frame-ancestors 'none';"
     )
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers.setdefault("Cache-Control", "no-cache, must-revalidate")
     return response
 
 

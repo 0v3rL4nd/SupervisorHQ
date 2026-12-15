@@ -58,7 +58,7 @@ def _rispondi_da_manuale(domanda: str, estratti_rag: str, username: str = "siste
     )
     risp = genera_risposta_llm(
         prompt=prompt,
-        complexity="medium",
+        complexity="auto",
         json_mode=False,
         caller="agente_supporto_rag",
         username=username,

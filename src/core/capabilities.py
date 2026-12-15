@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Iterable, Optional
 from fastapi import Depends, HTTPException, Request, status
 
@@ -195,3 +196,191 @@ def calcola_capabilities(user: CurrentUser) -> dict:
         "widgets": widgets,
         "tools": tools,
     }
+
+
+# ==============================================================================
+# INTERNAL CHAT RBAC SCOPE & AGENT ALLOWLIST
+# ==============================================================================
+AGENT_REQUIRED_MODULES: dict[str, frozenset[str]] = {
+    "AGENTE_SICUREZZA": frozenset({"security_siem", "security_sessions"}),
+    "AGENTE_CONTABILITA": frozenset({"fatture"}),
+    "AGENTE_SUPPORTO": frozenset({"ticket"}),
+    "AGENTE_COMMERCIALE": frozenset({"catalogo", "fatture", "chat_ai"}),
+    "AGENTE_COMPLIANCE": frozenset({"policy_view", "security_siem", "fatture", "catalogo"}),
+    "AGENTE_SEGRETERIA": frozenset({"agenda", "inbox", "verbali"}),
+    "AGENTE_OPERATIVO": frozenset({"verbali", "chat_ai"}),
+}
+
+HITL_ACTION_REQUIRED_MODULES: dict[str, frozenset[str]] = {
+    "TICKET": frozenset({"ticket"}),
+    "FATTURA": frozenset({"fatture"}),
+    "CATALOGO": frozenset({"catalogo"}),
+    "EMAIL": frozenset({"inbox", "catalogo", "agenda", "ticket"}),
+    "RIUNIONE": frozenset({"agenda", "verbali"}),
+}
+
+CHAT_RESTRICTED_DOMAINS: tuple[dict[str, object], ...] = (
+    {
+        "id": "security_siem",
+        "label": "Sicurezza & Mini-SIEM (SOC)",
+        "required_modules": frozenset({"security_siem", "security_sessions"}),
+        "pattern": re.compile(
+            r"\b(?:"
+            r"mini-?siem|siem|soc|lockout|"
+            r"audit\s+(?:log|sicurezza|soc)|"
+            r"eventi\s+(?:di\s+)?sicurezza|"
+            r"(?:stato|postura)\s+(?:della\s+|di\s+)?sicurezza|"
+            r"account\s+bloccati|"
+            r"sessioni\s+(?:jwt|attive)|"
+            r"revoca\s+session\w*|"
+            r"violazioni\s+dlp|"
+            r"(?:alert|telemetria)\s+soc"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "policy_compliance",
+        "label": "Policy Matrix & Governance PDP",
+        "required_modules": frozenset({"policy_view", "security_siem"}),
+        "pattern": re.compile(
+            r"\b(?:"
+            r"policy\s+matrix|"
+            r"matrice\s+(?:dei\s+)?permessi|"
+            r"(?:regole|soglie)\s+pdp|"
+            r"(?:audit|rischi)\s+gdpr"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "users_admin",
+        "label": "Amministrazione Utenti & Ruoli",
+        "required_modules": frozenset({"users_roles_admin"}),
+        "pattern": re.compile(
+            r"\b(?:"
+            r"gestione\s+utenti|"
+            r"ruoli\s+multipli|"
+            r"(?:elenco|lista)\s+utenti|"
+            r"(?:crea|elimina)\s+(?:utente|dipendente)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "billing_finance",
+        "label": "Amministrazione, Fatture & Bilancio",
+        "required_modules": frozenset({"fatture"}),
+        "pattern": re.compile(
+            r"\b(?:"
+            r"fattur\w*|bilanci\w*|incass\w*|contabil\w*|"
+            r"flusso\s+di\s+cassa|"
+            r"saldo\s+(?:cassa|netto)|"
+            r"entrate\s+e\s+uscite|"
+            r"debiti\s+fornitori|"
+            r"crediti\s+clienti|"
+            r"registra\s+pagamento"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    },
+    {
+        "id": "support_tickets",
+        "label": "Assistenza Tecnica & Ticket",
+        "required_modules": frozenset({"ticket"}),
+        "pattern": re.compile(
+            r"\b(?:"
+            r"tickets?|"
+            r"segnalazioni\s+tecniche|"
+            r"coda\s+ticket|"
+            r"sla\s+assistenza|"
+            r"assistenza\s+tecnica\s+aperta"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    },
+)
+
+
+def ottieni_moduli_utente(user: Optional[CurrentUser]) -> set[str]:
+    """Return the exact set of authorized UI/chat modules for `user` (fail-closed when None)."""
+    if user is None:
+        return set()
+    caps = calcola_capabilities(user)
+    return set(caps.get("modules") or [])
+
+
+def ottieni_agenti_autorizzati_utente(user: Optional[CurrentUser]) -> set[str]:
+    """Return the subset of specialist agents that `user` is authorized to invoke."""
+    if user is None:
+        return {"AGENTE_OPERATIVO"}
+    if user.is_admin:
+        return set(AGENT_REQUIRED_MODULES.keys())
+
+    allowed_modules = ottieni_moduli_utente(user)
+    allowed: set[str] = set()
+    for agent_name, req_mods in AGENT_REQUIRED_MODULES.items():
+        if allowed_modules & req_mods:
+            allowed.add(agent_name)
+    return allowed or {"AGENTE_OPERATIVO"}
+
+
+def ottieni_tipi_hitl_autorizzati(user: Optional[CurrentUser]) -> list[str]:
+    """Return the HITL action types (`TICKET`, `FATTURA`, etc.) allowed for `user`."""
+    if user is None:
+        return []
+    if user.is_admin:
+        return list(HITL_ACTION_REQUIRED_MODULES.keys())
+    allowed_modules = ottieni_moduli_utente(user)
+    return [
+        action_type
+        for action_type, req_mods in HITL_ACTION_REQUIRED_MODULES.items()
+        if allowed_modules & req_mods
+    ]
+
+
+def verifica_competenza_chat(user: Optional[CurrentUser], testo: str) -> tuple[bool, list[str], list[str]]:
+    """
+    Verify whether an employee's internal chat query falls within their authorized RBAC scope.
+    Returns `(authorized, denied_area_labels, user_active_departments)`.
+    """
+    if user is None:
+        return False, ["Sessione non autenticata"], []
+
+    caps = calcola_capabilities(user)
+    reparti = list(caps.get("reparti_attivi") or ([user.reparto] if user.reparto else []))
+    if user.is_admin:
+        return True, [], reparti
+
+    allowed_modules = set(caps.get("modules") or [])
+    txt = (testo or "").strip().lower()
+    if not txt:
+        return True, [], reparti
+
+    denied_labels: list[str] = []
+    for domain in CHAT_RESTRICTED_DOMAINS:
+        req_mods: frozenset[str] = domain["required_modules"]  # type: ignore[assignment]
+        if allowed_modules & req_mods:
+            continue
+        pattern: re.Pattern[str] = domain["pattern"]  # type: ignore[assignment]
+        if pattern.search(txt):
+            denied_labels.append(str(domain["label"]))
+
+    return (len(denied_labels) == 0), denied_labels, reparti
+
+
+def formatta_rifiuto_competenza_chat(
+    user: CurrentUser,
+    aree_negate: list[str],
+    reparti_attivi: list[str],
+) -> str:
+    """Build a clear Italian RBAC scope denial response for internal employee chat."""
+    aree_str = ", ".join(aree_negate)
+    reparti_str = ", ".join(reparti_attivi) if reparti_attivi else (user.reparto or "Generale")
+    return (
+        f"🚫 **Accesso non autorizzato per area di competenza**\n\n"
+        f"Il tuo profilo (`{user.username}` · ruolo **{user.ruolo}**, reparti **{reparti_str}**) "
+        f"non dispone dei permessi per consultare o operare sulle aree richieste: **{aree_str}**.\n\n"
+        f"Posso invece assisterti su tutto ciò che rientra nelle tue aree abilitate "
+        f"(**{reparti_str}**, documenti autorizzati della tua Knowledge Base e verbali assegnati)."
+    )

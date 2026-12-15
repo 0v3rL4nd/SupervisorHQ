@@ -29,7 +29,7 @@ from src.core.db import (
     ottieni_azione_verbale,
     registra_evento_sicurezza,
 )
-from src.core.security import MAX_FILE_SIZE_BYTES, calcola_rischio_azione
+from src.core.security import MAX_FILE_SIZE_BYTES, analizza_sicurezza_testo, calcola_rischio_azione
 from src.tools.document_parser import estrai_testo_da_bytes
 from src.workflow.blackboard import registra_flusso_su_blackboard
 
@@ -192,14 +192,33 @@ def api_approva_azione_verbale(
 @router.post("/verbali/testo")
 def api_verbale_da_testo(
     req: VerbaleTestoRequest,
+    async_mode: bool = Query(False),
     user: CurrentUser = Depends(get_current_employee),
 ):
-    if not req.testo.strip():
+    testo = (req.testo or "").strip()
+    if not testo:
         raise HTTPException(status_code=400, detail="Il testo del verbale è vuoto.")
     try:
-        risultato = elabora_verbale(req.testo.strip(), username=user.username, fonte="TESTO")
+        if async_mode:
+            chk = analizza_sicurezza_testo(testo, contesto=f"elabora_verbale ({user.username})")
+            if not chk.get("sicuro", False):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Verbale bloccato dal Semantic Firewall ({chk.get('livello_rischio', 'ALTO')}): {chk.get('motivo', 'contenuto non sicuro')}",
+                )
+            job = accoda_job(
+                "VERBALE_UPLOAD",
+                {"testo": testo, "username": user.username, "fonte": "TESTO"},
+                created_by=user.username,
+                max_retries=1,
+            )
+            return {"status": "queued", "job": job}
+
+        risultato = elabora_verbale(testo, username=user.username, fonte="TESTO")
         _traccia_verbale_su_blackboard(risultato, user.username, "TESTO")
         return {"status": "ok", "dati": risultato}
+    except HTTPException:
+        raise
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
     except Exception as e:
@@ -226,10 +245,17 @@ async def api_verbale_da_file(
         fonte = f"FILE:{file.filename}"
 
         if async_mode:
+            chk = await run_in_threadpool(analizza_sicurezza_testo, testo, f"elabora_verbale ({user.username})")
+            if not chk.get("sicuro", False):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Verbale bloccato dal Semantic Firewall ({chk.get('livello_rischio', 'ALTO')}): {chk.get('motivo', 'contenuto non sicuro')}",
+                )
             job = accoda_job(
                 "VERBALE_UPLOAD",
                 {"testo": testo, "username": user.username, "fonte": fonte},
                 created_by=user.username,
+                max_retries=1,
             )
             return {"status": "queued", "job": job}
 

@@ -12,7 +12,11 @@ from src.api.deps import CACHE_EMAIL_PER_UTENTE, enforce_semantic_firewall
 from src.api.schemas import ApprovaAzioneVerbaleRequest, ChatInternaRequest, RichiestaCollaborativa
 from src.core import security as sec_guard
 from src.core.auth import CurrentUser
-from src.core.capabilities import get_current_employee
+from src.core.capabilities import (
+    formatta_rifiuto_competenza_chat,
+    get_current_employee,
+    verifica_competenza_chat,
+)
 from src.core.db import (
     lista_task_collaborativi,
     lista_tutti_ticket,
@@ -102,6 +106,23 @@ def chat_assistente_interno(
             raise HTTPException(status_code=400, detail="La domanda non può essere vuota.")
 
         enforce_semantic_firewall(domanda, f"chat_interna ({utente})")
+
+        autorizzato_scope, aree_negate, reparti_attivi = verifica_competenza_chat(user, domanda)
+        if not autorizzato_scope:
+            registra_evento_sicurezza(
+                modulo="CHAT_RBAC",
+                livello_rischio="MEDIO",
+                azione="CHAT_RBAC_DENIED",
+                dettaglio=f"Chat legacy fuori competenza negata per '{utente}' ({user.reparto}): aree={aree_negate}.",
+                utente_o_mittente=utente,
+                contesto="chat_interna_legacy",
+            )
+            return {
+                "risposta": formatta_rifiuto_competenza_chat(user, aree_negate, reparti_attivi),
+                "accesso_negato_rbac": True,
+                "aree_negate": aree_negate,
+                "agenti_coinvolti": ["RBAC_GUARD"],
+            }
 
         logger.info("[CHAT - %s] Starting RBAC context retrieval", utente)
 
@@ -202,7 +223,7 @@ def chat_assistente_interno(
         risp = genera_risposta_llm(
             prompt=user_prompt,
             system_prompt=system_prompt,
-            complexity="high",
+            complexity="auto",
             json_mode=False,
             caller="chat_interna_legacy",
             username=utente,

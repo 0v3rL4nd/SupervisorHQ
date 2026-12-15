@@ -3,10 +3,23 @@
  */
 
 import { apiFetch } from './api.js';
-import { renderEmptyRow, renderMessage } from './dom.js';
+import { renderEmptyRow, renderMessage, showToast } from './dom.js';
 import { haTool } from './session.js';
 import { adminState, aggiornaKPI, handleAdminError } from './admin_state.js';
 import { costruisciFormModificaInline, costruisciFormRigeneraAI } from './minutes_action_forms.js';
+
+function classificaOrigineFonte(fonte) {
+    const f = String(fonte || '').trim().toUpperCase();
+    if (f.startsWith('PORTALE')) return 'PORTALE';
+    if (f.startsWith('CHAT')) return 'CHAT';
+    return 'VERBALI';
+}
+
+function etichettaOrigine(origine) {
+    if (origine === 'PORTALE') return '🌐 Portale Clienti';
+    if (origine === 'CHAT') return '💬 Chat Interna';
+    return '📝 Verbale';
+}
 
 export function cambiaSottoVistaVerbali(subId) {
     const sel = document.getElementById('verbali_subview_select');
@@ -22,11 +35,15 @@ export function renderArchivioVerbali() {
     const q = (document.getElementById('filtro_verbali')?.value || '').trim().toLowerCase();
     tbody.replaceChildren();
 
-    const filtrati = adminState.verbali.filter(v =>
-        (v.titolo || '').toLowerCase().includes(q) ||
-        (v.fonte || '').toLowerCase().includes(q) ||
-        (v.username_creatore || '').toLowerCase().includes(q)
-    );
+    // Only genuine meeting minutes belong in the Verbali archive (Portal & Chat HITL live in Coda HITL)
+    const filtrati = adminState.verbali.filter((v) => {
+        if (classificaOrigineFonte(v.fonte) !== 'VERBALI') return false;
+        return (
+            (v.titolo || '').toLowerCase().includes(q) ||
+            (v.fonte || '').toLowerCase().includes(q) ||
+            (v.username_creatore || '').toLowerCase().includes(q)
+        );
+    });
 
     if (!filtrati.length) {
         renderEmptyRow(tbody, 6, 'Nessun verbale in archivio.');
@@ -81,10 +98,7 @@ export function renderArchivioVerbali() {
         bGoAz.className = 'btn btn-primary btn-sm';
         bGoAz.textContent = `Azioni (${azioni.length})`;
         bGoAz.onclick = () => {
-            const selStato = document.getElementById('filtro_azioni_stato');
-            if (selStato) selStato.value = 'TUTTE';
-            renderAzioniVerbali(v.id);
-            cambiaSottoVistaVerbali('sub_verbali_coda');
+            window.dispatchEvent(new CustomEvent('shq:open-hitl', { detail: { verbaleId: v.id } }));
         };
 
         tdGest.append(bView, bGoAz);
@@ -119,7 +133,10 @@ export function renderAzioniVerbali(filtroVerbaleId = null) {
 
     const filtroStato = document.getElementById('filtro_azioni_stato')?.value || 'ATTIVE';
     const filtroTipo = document.getElementById('filtro_azioni_tipo')?.value || 'TUTTI';
-    const sorgente = filtroVerbaleId ? adminState.verbali.filter(v => v.id === filtroVerbaleId) : adminState.verbali;
+    const filtroOrigine = document.getElementById('filtro_azioni_origine')?.value || 'TUTTE';
+    const sorgente = filtroVerbaleId
+        ? adminState.verbali.filter(v => v.id === filtroVerbaleId)
+        : adminState.verbali.filter(v => filtroOrigine === 'TUTTE' || classificaOrigineFonte(v.fonte) === filtroOrigine);
 
     let carteRenderizzate = 0;
 
@@ -147,15 +164,19 @@ export function renderAzioniVerbali(filtroVerbaleId = null) {
         leftHead.className = 'toolbar-inline';
         const titoloEl = document.createElement('strong');
         titoloEl.textContent = v.titolo || '';
+        const origine = classificaOrigineFonte(v.fonte);
+        const origEl = document.createElement('span');
+        origEl.className = `badge ${origine === 'PORTALE' ? 'role-badge' : 'badge-warn'}`;
+        origEl.textContent = etichettaOrigine(origine);
         const fonteEl = document.createElement('span');
-        fonteEl.className = 'badge badge-warn';
+        fonteEl.className = 'badge';
         fonteEl.textContent = v.fonte || 'TESTO';
-        leftHead.append(titoloEl, fonteEl);
+        leftHead.append(titoloEl, origEl, fonteEl);
 
         if (filtroVerbaleId) {
             const bReset = document.createElement('button');
             bReset.className = 'btn btn-sm';
-            bReset.textContent = 'Mostra tutti i verbali';
+            bReset.textContent = 'Mostra tutta la Coda HITL';
             bReset.onclick = () => renderAzioniVerbali(null);
             header.append(leftHead, bReset);
         } else {
@@ -355,25 +376,97 @@ async function gestisciAzioneVerbale(azioneObj, azione) {
     }
 }
 
+let _activeVerbaleJobPoller = null;
+
+function mostraStatoJobVerbale(messaggio, { visible = true, isError = false } = {}) {
+    const banner = document.getElementById('verbale_job_status');
+    if (!banner) return;
+    banner.textContent = messaggio || '';
+    banner.classList.toggle('hidden', !visible);
+    banner.classList.toggle('text-err', isError);
+}
+
+function avviaPollingJobVerbale(jobId, etichetta) {
+    if (_activeVerbaleJobPoller) {
+        window.clearInterval(_activeVerbaleJobPoller);
+        _activeVerbaleJobPoller = null;
+    }
+
+    const startedAt = Date.now();
+    mostraStatoJobVerbale(
+        `⏳ Analisi AI in background per "${etichetta}" (${jobId})… puoi continuare a usare il workspace, ti avviseremo appena le azioni saranno pronte in Coda HITL.`
+    );
+    showToast(`Verbale inviato in background (${jobId}). Puoi continuare a lavorare!`, 'info');
+
+    _activeVerbaleJobPoller = window.setInterval(async () => {
+        try {
+            const res = await apiFetch(`/api/v1/amministrazione/jobs/${encodeURIComponent(jobId)}`, {}, true);
+            const job = res.dati || {};
+            const st = String(job.status || '').toUpperCase();
+            const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+
+            if (st === 'PENDING' || st === 'RUNNING') {
+                mostraStatoJobVerbale(
+                    `⏳ Analisi AI in corso per "${etichetta}" (${jobId} · ${elapsedSec}s)… puoi continuare a usare le altre sezioni.`
+                );
+                return;
+            }
+
+            window.clearInterval(_activeVerbaleJobPoller);
+            _activeVerbaleJobPoller = null;
+
+            if (st === 'DONE') {
+                const nAz = job.result?.azioni_estratte ?? 0;
+                const titolo = job.result?.titolo || etichetta;
+                mostraStatoJobVerbale(
+                    `✅ Verbale "${titolo}" analizzato (${nAz} azioni estratte e inviate in Coda HITL).`
+                );
+                await caricaVerbali();
+                showToast(`Verbale "${titolo}" pronto! ${nAz} azioni in Coda HITL.`, 'ok');
+                const tabVerbaliAttivo = !document.getElementById('tab_verbali')?.classList.contains('hidden');
+                if (tabVerbaliAttivo) {
+                    window.dispatchEvent(new CustomEvent('shq:open-hitl', { detail: { verbaleId: null } }));
+                }
+            } else {
+                const errTxt = job.error_msg || 'Errore durante l\'elaborazione del verbale.';
+                mostraStatoJobVerbale(`⚠️ Analisi fallita per "${etichetta}": ${errTxt}`, { isError: true });
+                showToast(`Analisi verbale fallita: ${errTxt}`, 'err');
+            }
+        } catch (err) {
+            if (handleAdminError(err)) {
+                window.clearInterval(_activeVerbaleJobPoller);
+                _activeVerbaleJobPoller = null;
+            }
+        }
+    }, 3000);
+}
+
 export async function inviaVerbaleTesto() {
     const textarea = document.getElementById('verbale_testo');
     const btn = document.getElementById('btn_analizza_verbale');
     const testo = textarea.value.trim();
-    if (!testo) return alert('Incolla il testo del verbale prima di analizzare.');
+    if (!testo) {
+        showToast('Incolla il testo del verbale prima di analizzare.', 'warn');
+        return;
+    }
 
     btn.disabled = true;
-    btn.textContent = 'Analisi AI in corso...';
+    btn.textContent = 'Invio in coda...';
     try {
-        await apiFetch('/api/v1/amministrazione/verbali/testo', {
+        const res = await apiFetch('/api/v1/amministrazione/verbali/testo?async_mode=true', {
             method: 'POST',
             body: JSON.stringify({ testo }),
         }, true);
         textarea.value = '';
-        await caricaVerbali();
-        cambiaSottoVistaVerbali('sub_verbali_coda');
+        if (res.status === 'queued' && res.job?.job_id) {
+            avviaPollingJobVerbale(res.job.job_id, 'Verbale da testo');
+        } else {
+            await caricaVerbali();
+            window.dispatchEvent(new CustomEvent('shq:open-hitl', { detail: { verbaleId: null } }));
+        }
     } catch (err) {
         if (handleAdminError(err)) return;
-        alert(`Errore analisi verbale: ${err.message}`);
+        showToast(`Errore analisi verbale: ${err.message}`, 'err');
     } finally {
         btn.disabled = false;
         btn.textContent = 'Analizza Verbale con AI';
@@ -383,24 +476,32 @@ export async function inviaVerbaleTesto() {
 export async function caricaFileVerbale() {
     const input = document.getElementById('verbale_file');
     const btn = document.getElementById('btn_upload_verbale');
-    if (!input.files.length) return alert('Seleziona un file PDF, DOCX, TXT o MD.');
+    if (!input.files.length) {
+        showToast('Seleziona un file PDF, DOCX, TXT o MD.', 'warn');
+        return;
+    }
 
+    const file = input.files[0];
     const formData = new FormData();
-    formData.append('file', input.files[0]);
+    formData.append('file', file);
 
     btn.disabled = true;
     btn.textContent = 'Caricamento...';
     try {
-        await apiFetch('/api/v1/amministrazione/verbali/upload', {
+        const res = await apiFetch('/api/v1/amministrazione/verbali/upload?async_mode=true', {
             method: 'POST',
             body: formData,
         }, true);
         input.value = '';
-        await caricaVerbali();
-        cambiaSottoVistaVerbali('sub_verbali_coda');
+        if (res.status === 'queued' && res.job?.job_id) {
+            avviaPollingJobVerbale(res.job.job_id, file.name);
+        } else {
+            await caricaVerbali();
+            window.dispatchEvent(new CustomEvent('shq:open-hitl', { detail: { verbaleId: null } }));
+        }
     } catch (err) {
         if (handleAdminError(err)) return;
-        alert(`Errore caricamento file: ${err.message}`);
+        showToast(`Errore caricamento file: ${err.message}`, 'err');
     } finally {
         btn.disabled = false;
         btn.textContent = 'Carica & Analizza File';

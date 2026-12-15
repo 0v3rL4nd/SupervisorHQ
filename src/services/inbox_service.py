@@ -55,7 +55,7 @@ def _triage_unread_email(username: str, email: dict[str, Any]) -> dict[str, Any]
             )
             risp = genera_risposta_llm(
                 prompt=prompt_bozza,
-                complexity="low",
+                complexity="auto",
                 json_mode=False,
                 caller="inbox_bozza_triage",
                 username=username,
@@ -183,7 +183,7 @@ def regenerate_inbox_draft(
     )
     risp = genera_risposta_llm(
         prompt=prompt,
-        complexity="medium",
+        complexity="auto",
         json_mode=False,
         caller="inbox_rigenera_bozza",
         username=username,

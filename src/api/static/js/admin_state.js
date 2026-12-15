@@ -217,11 +217,17 @@ export function aggiornaKPI() {
         elBilPrevSub.textContent = `Entrate tot. ${formatEuro(bil.entrate_totali)} − Uscite tot. ${formatEuro(bil.uscite_totali)}`;
     }
 
-    // 3. Pending HITL Queue
+    // 3. Pending HITL Queue (Bento KPI + Sidebar Badge)
     const pendingHitl = adminState.verbali.reduce(
         (acc, v) => acc + (v.azioni || []).filter(a => ['DA_CONFERMARE', 'CONFLITTO', 'ATTENZIONE'].includes(a.stato)).length,
         0
     );
     const elHitl = document.getElementById('kpi_hitl_pending');
     if (elHitl) elHitl.textContent = pendingHitl;
+
+    const sideBadge = document.getElementById('sidebar_hitl_badge');
+    if (sideBadge) {
+        sideBadge.textContent = String(pendingHitl);
+        sideBadge.classList.toggle('hidden', pendingHitl <= 0);
+    }
 }

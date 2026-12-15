@@ -11,10 +11,20 @@ from src.core.security.jwt_auth import (
     ALGORITHM,
     RUOLI_DIPENDENTI_VALIDI,
     SECRET_KEY,
+    clear_auth_cookies,
+    crea_refresh_token,
     crea_token,
     estrai_payload_token,
     get_current_username,
+    ruota_refresh_token,
     security_scheme,
+    set_auth_cookies,
+)
+from src.core.security.portal_otp import (
+    crea_token_sessione_portale,
+    genera_otp_portale,
+    verifica_otp_portale,
+    verifica_token_sessione_portale,
 )
 from src.core.security.fs_sandbox import find_docs_file, resolve_safe_docs_path
 from src.core.security.output_dlp import ispeziona_output_dlp
@@ -40,9 +50,17 @@ __all__ = [
     "RUOLI_DIPENDENTI_VALIDI",
     "SECRET_KEY",
     "crea_token",
+    "crea_refresh_token",
+    "ruota_refresh_token",
+    "set_auth_cookies",
+    "clear_auth_cookies",
     "estrai_payload_token",
     "get_current_username",
     "security_scheme",
+    "genera_otp_portale",
+    "verifica_otp_portale",
+    "crea_token_sessione_portale",
+    "verifica_token_sessione_portale",
     "MAX_CHARS_PRATICA",
     "analizza_sicurezza_testo",
     "incapsula_input_non_fidato",

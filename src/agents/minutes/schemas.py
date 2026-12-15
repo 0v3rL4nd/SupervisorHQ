@@ -46,6 +46,10 @@ class ActionItem(BaseModel):
         default=False,
         description="True se l'attività riguarda un bug, guasto o problema tecnico da tracciare come ticket.",
     )
+    email_cliente: Optional[str] = Field(
+        default=None,
+        description="Se richiede_ticket=True, email del CLIENTE richiedente (MAI l'email dell'operatore interno; null se assente).",
+    )
     richiede_email: bool = Field(
         default=False,
         description="True se l'attività prevede di inviare un'email o un documento via email a un cliente o collega.",

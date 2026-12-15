@@ -114,11 +114,74 @@ def format_policy_error(exc: PolicyDeniedError | ApprovalRequiredError) -> str:
     )
 
 
+def _extract_json_object(raw_content: str) -> Any:
+    """Parse JSON from an LLM response, stripping optional markdown fences or surrounding text."""
+    text = (raw_content or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].strip().startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(text[start : end + 1])
+        raise
+
+
+def parse_structured_json(raw_content: str, schema_cls: type[TModel]) -> TModel:
+    """
+    Validate an LLM JSON response against `schema_cls`, gracefully unwrapping common
+    local-LLM schema echoes such as `{"properties": {...}}` or `{"<ModelName>": {...}}`.
+    """
+    try:
+        return schema_cls.model_validate_json(raw_content)
+    except Exception:
+        pass
+
+    data = _extract_json_object(raw_content)
+    if isinstance(data, dict):
+        expected_fields = set(schema_cls.model_fields.keys())
+        # Unwrap JSON Schema wrapper: {"properties": {...}} or {"type": "object", "properties": {...}}
+        if (
+            "properties" in data
+            and "properties" not in expected_fields
+            and isinstance(data["properties"], dict)
+        ):
+            data = data["properties"]
+        # Unwrap single-key model-name / container wrapper: {"BozzaRisoluzioneTicket": {...}}
+        elif len(data) == 1:
+            only_key, only_val = next(iter(data.items()))
+            if only_key not in expected_fields and isinstance(only_val, dict):
+                if expected_fields & set(only_val.keys()):
+                    data = only_val
+
+        # Unwrap schema-like leaf dicts {"value": "..."} when a scalar string is expected
+        if isinstance(data, dict):
+            normalized: dict[str, Any] = {}
+            for k, v in data.items():
+                if isinstance(v, dict) and k in expected_fields:
+                    field_info = schema_cls.model_fields[k]
+                    if field_info.annotation is str and "value" in v and isinstance(v["value"], str):
+                        normalized[k] = v["value"]
+                        continue
+                normalized[k] = v
+            data = normalized
+
+    return schema_cls.model_validate(data)
+
+
 def call_structured_llm(
     *,
     prompt: str,
     schema_cls: type[TModel],
-    complexity: str = "medium",
+    complexity: str = "auto",
     caller: str = "agent",
     username: str = "sistema",
 ) -> TModel:
@@ -130,7 +193,7 @@ def call_structured_llm(
         caller=caller,
         username=username,
     )
-    return schema_cls.model_validate_json(resp.content)
+    return parse_structured_json(resp.content, schema_cls)
 
 
 def run_peer_specialist(
@@ -143,7 +206,7 @@ def run_peer_specialist(
     fallback_data: dict[str, Any],
     data_builder: Callable[[dict[str, Any]], dict[str, Any]],
     username: str = "sistema",
-    complexity: str = "medium",
+    complexity: str = "auto",
 ) -> dict[str, Any]:
     """Execute a peer-specialist LLM call with JSON parsing, peer allowlist validation, and safe fallback."""
     try:

@@ -3,24 +3,32 @@
 from __future__ import annotations
 
 import logging
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 
 from src.api.deps import rate_limit
 from src.api.schemas import LoginRequest
 from src.core.auth import CurrentUser, normalizza_ruolo
 from src.core.capabilities import calcola_capabilities, get_current_employee
+from src.core.config import REFRESH_COOKIE_NAME
 from src.core.db import (
     autentica_dipendente,
     ottieni_dipendente,
     registra_evento_sicurezza,
     registra_tentativo_login_fallito,
     reset_lockout_account,
+    revoca_refresh_tokens_utente,
     revoca_sessione_jwt,
     verifica_stato_lockout,
 )
 from src.core.google_auth import completa_autorizzazione, crea_url_autorizzazione
-from src.core.security import crea_token
+from src.core.security import (
+    clear_auth_cookies,
+    crea_refresh_token,
+    crea_token,
+    ruota_refresh_token,
+    set_auth_cookies,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +38,7 @@ router = APIRouter(prefix="/api/v1/auth", tags=["Autenticazione & Google OAuth"]
 @router.post("/login")
 def login_operatore(
     req: LoginRequest,
+    response: Response,
     ip: str = Depends(
         rate_limit(
             "/api/v1/auth/login",
@@ -87,11 +96,50 @@ def login_operatore(
     reset_lockout_account(dipendente["username"])
     ruolo_norm = normalizza_ruolo(dipendente["ruolo"])
     token = crea_token(dipendente["username"], ruolo_norm, ip_address=ip)
+    refresh_token = crea_refresh_token(dipendente["username"], ip_address=ip)
+    set_auth_cookies(response, access_token=token, refresh_token=refresh_token)
     return {
         "access_token": token,
         "token_type": "bearer",
         "username": dipendente["username"],
         "nome": dipendente["nome_completo"],
+        "ruolo": ruolo_norm,
+        "reparto": dipendente["reparto"],
+    }
+
+
+@router.post("/refresh")
+def refresh_sessione(
+    request: Request,
+    response: Response,
+    payload: dict | None = Body(default=None),
+    ip: str = Depends(
+        rate_limit(
+            "/api/v1/auth/refresh",
+            max_requests=20,
+            window_sec=60,
+            detail_template="Troppe richieste di rinnovo sessione. Riprova tra {retry} secondi.",
+        )
+    ),
+):
+    """Rotate HttpOnly refresh token and issue a fresh short-lived access JWT."""
+    raw_refresh = request.cookies.get(REFRESH_COOKIE_NAME)
+    if not raw_refresh and isinstance(payload, dict):
+        raw_refresh = str(payload.get("refresh_token") or "").strip()
+
+    username, new_refresh = ruota_refresh_token(raw_refresh or "", ip_address=ip)
+    dipendente = ottieni_dipendente(username)
+    if not dipendente:
+        clear_auth_cookies(response)
+        raise HTTPException(status_code=401, detail="Account non più attivo.")
+
+    ruolo_norm = normalizza_ruolo(dipendente["ruolo"])
+    new_access = crea_token(dipendente["username"], ruolo_norm, ip_address=ip)
+    set_auth_cookies(response, access_token=new_access, refresh_token=new_refresh)
+    return {
+        "access_token": new_access,
+        "token_type": "bearer",
+        "username": dipendente["username"],
         "ruolo": ruolo_norm,
         "reparto": dipendente["reparto"],
     }
@@ -116,10 +164,15 @@ def get_capabilities_utente(user: CurrentUser = Depends(get_current_employee)):
 
 
 @router.post("/logout")
-def logout_operatore(user: CurrentUser = Depends(get_current_employee)):
-    """Immediately revoke the current JWT session in SQLite."""
+def logout_operatore(
+    response: Response,
+    user: CurrentUser = Depends(get_current_employee),
+):
+    """Immediately revoke the current JWT session and all refresh tokens, and clear HttpOnly cookies."""
     if user.jti:
         revoca_sessione_jwt(user.jti, revoked_by=f"logout:{user.username}")
+    revoca_refresh_tokens_utente(user.username)
+    clear_auth_cookies(response)
     return {"status": "ok", "messaggio": f"Logout effettuato e sessione revocata per {user.username}."}
 
 

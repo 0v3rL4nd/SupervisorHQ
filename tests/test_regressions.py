@@ -115,14 +115,18 @@ def test_fail_closed_rbac_for_specialist_agents(isolated_db, sample_users, monke
         lambda **kw: (captured_peer_prompts.append(kw["prompt"]) or {"risposta": "ok", "dati": {}, "consulto_peer": None}),
     )
 
-    peer_orchestrator._esegui_agente_dominio("AGENTE_CONTABILITA", "Elenca fatture", {}, user=None)
-    peer_orchestrator._esegui_agente_dominio("AGENTE_CONTABILITA", "Elenca fatture", {}, user=sample_users["operatore"])
-    peer_orchestrator._esegui_agente_dominio("AGENTE_SUPPORTO", "Elenca ticket", {}, user=None)
+    res_fin_none = peer_orchestrator._esegui_agente_dominio("AGENTE_CONTABILITA", "Elenca fatture", {}, user=None)
+    res_fin_op = peer_orchestrator._esegui_agente_dominio(
+        "AGENTE_CONTABILITA", "Elenca fatture", {}, user=sample_users["operatore"]
+    )
+    res_sup_none = peer_orchestrator._esegui_agente_dominio("AGENTE_SUPPORTO", "Elenca ticket", {}, user=None)
 
-    assert len(captured_peer_prompts) == 3
-    assert "F-2026/SECRET" not in captured_peer_prompts[0]
-    assert "F-2026/SECRET" not in captured_peer_prompts[1]
-    assert "TCK-999" not in captured_peer_prompts[2]
+    # Hard fail-closed: unauthorized specialist agents are blocked before any LLM prompt is constructed
+    assert captured_peer_prompts == []
+    for res in (res_fin_none, res_fin_op, res_sup_none):
+        assert res["dati"].get("autorizzato") is False
+        assert "F-2026/SECRET" not in str(res)
+        assert "TCK-999" not in str(res)
 
 
 # ---------------------------------------------------------------------------
@@ -297,3 +301,52 @@ def test_audit_csv_export_neutralizes_formula_injection():
     )
     assert "'=HYPERLINK" in csv_out
     assert "'+cmd()" in csv_out
+
+
+# ---------------------------------------------------------------------------
+# Regression: LLM echoing JSON Schema `{"properties": {...}}` wrapper on ticket resolution
+# ---------------------------------------------------------------------------
+def test_parse_structured_json_unwraps_schema_properties_wrapper(isolated_db, monkeypatch):
+    import json
+    from src.agents import ticket_resolution_agent as tra
+    from src.core.llm_router import LLMResponse
+
+    wrapped_json = json.dumps(
+        {
+            "properties": {
+                "diagnosi": "Timeout connessione database.",
+                "piano_azione": "Riavviare il servizio e verificare i log.",
+                "oggetto_email": "[TCK-42] Aggiornamento assistenza",
+                "risposta_cliente": "Gentile cliente, stiamo verificando la connessione.",
+                "stato_suggerito": "in_lavorazione",
+            }
+        }
+    )
+
+    monkeypatch.setattr(tra, "analizza_sicurezza_testo", lambda txt, contesto="": {"sicuro": True, "livello_rischio": "BASSO", "motivo": ""})
+    monkeypatch.setattr(
+        tra,
+        "genera_risposta_llm",
+        lambda **kw: LLMResponse(
+            content=f"```json\n{wrapped_json}\n```",
+            provider="ollama",
+            model="mock",
+            complexity="medium",
+            latency_ms=5,
+        ),
+    )
+
+    bozza = tra.genera_bozza_risoluzione_ticket(
+        {
+            "codice_ticket": "TCK-42",
+            "email_cliente": "cliente@example.com",
+            "problema": "Errore di connessione intermittente",
+            "priorita": "ALTA",
+            "stato": "APERTO",
+        },
+        username="giulia.bianchi",
+    )
+    assert bozza["bloccato_firewall"] is False
+    assert bozza["bloccato_policy"] is False
+    assert bozza["diagnosi"] == "Timeout connessione database."
+    assert bozza["stato_suggerito"] == "IN_LAVORAZIONE"

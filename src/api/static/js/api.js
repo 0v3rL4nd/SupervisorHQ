@@ -1,35 +1,140 @@
 /**
- * Centralized HTTP client helpers (JSON, FormData uploads, and authenticated binary downloads).
+ * Centralized HTTP client helpers:
+ * - Uses HttpOnly SameSite=Lax cookies (`credentials: 'same-origin'`) with zero JWTs in localStorage.
+ * - Single-flight silent refresh on HTTP 401 via `POST /api/v1/auth/refresh`.
+ * - Automatic `Idempotency-Key` header on mutating requests (POST/PUT/DELETE) reused across retries.
+ * - Supports JSON, FormData uploads, authenticated binary downloads, and SSE streaming.
  */
 
-export const getToken = () => localStorage.getItem('shq_token') || '';
+const AUTH_HINT_KEY = 'shq_auth_active';
+
+// Clean up any legacy raw JWT left in localStorage from older versions
+try {
+    localStorage.removeItem('shq_token');
+} catch {
+    // Ignore storage restrictions
+}
+
+let _authActive = false;
+try {
+    _authActive = sessionStorage.getItem(AUTH_HINT_KEY) === '1';
+} catch {
+    _authActive = false;
+}
+
+export const getToken = () => (_authActive ? 'cookie-session' : '');
 export const setToken = (t) => {
     if (t) {
-        localStorage.setItem('shq_token', t);
+        _authActive = true;
+        try {
+            sessionStorage.setItem(AUTH_HINT_KEY, '1');
+        } catch {
+            // Ignore storage restrictions
+        }
     }
 };
-export const clearToken = () => localStorage.removeItem('shq_token');
+export const clearToken = () => {
+    _authActive = false;
+    try {
+        sessionStorage.removeItem(AUTH_HINT_KEY);
+        localStorage.removeItem('shq_token');
+    } catch {
+        // Ignore storage restrictions
+    }
+};
 
-function buildHeaders(options = {}, requiresAuth = false) {
+function generateIdempotencyKey() {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID();
+    }
+    return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function shouldAttachIdempotencyKey(url, method) {
+    const m = (method || 'GET').toUpperCase();
+    if (!['POST', 'PUT', 'DELETE'].includes(m)) return false;
+    if (
+        url.includes('/auth/login') ||
+        url.includes('/auth/refresh') ||
+        url.includes('/auth/logout') ||
+        url.includes('/portale/auth/')
+    ) {
+        return false;
+    }
+    return true;
+}
+
+function buildHeaders(url, options = {}, idempotencyKey = null) {
     const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
     const headers = {
         ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
         ...(options.headers || {}),
     };
-
-    if (requiresAuth) {
-        const token = getToken();
-        if (!token) {
-            throw new Error('AUTH_REQUIRED');
-        }
-        headers['Authorization'] = `Bearer ${token}`;
+    const method = (options.method || 'GET').toUpperCase();
+    if (idempotencyKey && shouldAttachIdempotencyKey(url, method) && !headers['Idempotency-Key']) {
+        headers['Idempotency-Key'] = idempotencyKey;
     }
     return headers;
 }
 
+let _refreshInFlight = null;
+
+async function trySilentRefresh() {
+    if (_refreshInFlight) return _refreshInFlight;
+    _refreshInFlight = (async () => {
+        try {
+            const res = await fetch('/api/v1/auth/refresh', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+            });
+            if (res.ok) {
+                setToken('cookie-session');
+                return true;
+            }
+            return false;
+        } catch {
+            return false;
+        } finally {
+            _refreshInFlight = null;
+        }
+    })();
+    return _refreshInFlight;
+}
+
+export async function checkActiveSession() {
+    try {
+        let res = await fetch('/api/v1/auth/me', { credentials: 'same-origin' });
+        if (res.status === 401) {
+            const refreshed = await trySilentRefresh();
+            if (refreshed) {
+                res = await fetch('/api/v1/auth/me', { credentials: 'same-origin' });
+            }
+        }
+        if (res.ok) {
+            setToken('cookie-session');
+            return await res.json().catch(() => ({}));
+        }
+    } catch {
+        // Network error
+    }
+    clearToken();
+    return null;
+}
+
 export async function apiFetch(url, options = {}, requiresAuth = false) {
-    const headers = buildHeaders(options, requiresAuth);
-    const res = await fetch(url, { ...options, headers });
+    const method = (options.method || 'GET').toUpperCase();
+    const idemKey = shouldAttachIdempotencyKey(url, method) ? generateIdempotencyKey() : null;
+    const headers = buildHeaders(url, options, idemKey);
+
+    let res = await fetch(url, { ...options, headers, credentials: 'same-origin' });
+
+    if (res.status === 401 && requiresAuth) {
+        const refreshed = await trySilentRefresh();
+        if (refreshed) {
+            res = await fetch(url, { ...options, headers, credentials: 'same-origin' });
+        }
+    }
 
     if (res.status === 401 && requiresAuth) {
         clearToken();
@@ -45,8 +150,8 @@ export async function apiFetch(url, options = {}, requiresAuth = false) {
 }
 
 /**
- * Consume a POST/GET Server-Sent Events (SSE) stream with incremental frame parsing.
- * Invokes `onStatus`, `onToken`, `onFinal`, and throws on HTTP or SSE error events.
+ * Consume a POST/GET Server-Sent Events (SSE) stream with incremental frame parsing,
+ * HttpOnly cookie auth, and silent token refresh on 401.
  */
 export async function apiFetchStream(
     url,
@@ -54,10 +159,16 @@ export async function apiFetchStream(
     requiresAuth = false,
     { onStatus = null, onToken = null, onFinal = null } = {}
 ) {
-    const headers = buildHeaders(options, requiresAuth);
+    const headers = buildHeaders(url, options, null);
     headers['Accept'] = 'text/event-stream';
 
-    const res = await fetch(url, { ...options, headers });
+    let res = await fetch(url, { ...options, headers, credentials: 'same-origin' });
+    if (res.status === 401 && requiresAuth) {
+        const refreshed = await trySilentRefresh();
+        if (refreshed) {
+            res = await fetch(url, { ...options, headers, credentials: 'same-origin' });
+        }
+    }
     if (res.status === 401 && requiresAuth) {
         clearToken();
         window.dispatchEvent(new CustomEvent('shq:unauthorized'));
@@ -128,10 +239,16 @@ export async function apiFetchStream(
 }
 
 export async function apiDownload(url, fallbackFilename, requiresAuth = true) {
-    const headers = buildHeaders({ headers: {} }, requiresAuth);
+    const headers = buildHeaders(url, { headers: {} }, null);
     delete headers['Content-Type'];
 
-    const res = await fetch(url, { headers });
+    let res = await fetch(url, { headers, credentials: 'same-origin' });
+    if (res.status === 401 && requiresAuth) {
+        const refreshed = await trySilentRefresh();
+        if (refreshed) {
+            res = await fetch(url, { headers, credentials: 'same-origin' });
+        }
+    }
     if (res.status === 401 && requiresAuth) {
         clearToken();
         window.dispatchEvent(new CustomEvent('shq:unauthorized'));

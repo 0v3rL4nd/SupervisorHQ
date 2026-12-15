@@ -1,10 +1,10 @@
-import { apiFetch, getToken, setToken, clearToken, fetchCapabilities } from './api.js';
+import { apiFetch, checkActiveSession, getToken, setToken, clearToken, fetchCapabilities } from './api.js';
 import { showToast } from './dom.js';
 import { clearCurrentCaps } from './session.js';
 import {
     caricaCatalogoClienti,
     inizializzaEventiClient,
-} from './client.js';
+} from './client.js?v=20261215b';
 import {
     applicaCapabilitiesUI,
     caricaPolicyMatrix,
@@ -87,14 +87,49 @@ export function mostraVista(nome) {
     }
 }
 
-function chiudiMenuMobile() {
-    const sidebar = document.getElementById('admin_sidebar');
-    const toggle = document.getElementById('btn_mobile_menu');
-    sidebar?.classList.remove('sidebar-open');
-    toggle?.setAttribute('aria-expanded', 'false');
+const SIDEBAR_COLLAPSED_KEY = 'shq_sidebar_collapsed';
+
+function isMobileViewport() {
+    return window.matchMedia('(max-width: 960px)').matches;
 }
 
-function attivaTab(tabId) {
+function aggiornaBottoneMenu() {
+    const appShell = document.getElementById('view_admin');
+    const sidebar = document.getElementById('admin_sidebar');
+    const toggle = document.getElementById('btn_mobile_menu');
+    if (!toggle) return;
+
+    const isOpen = isMobileViewport()
+        ? Boolean(sidebar?.classList.contains('sidebar-open'))
+        : !Boolean(appShell?.classList.contains('sidebar-collapsed'));
+
+    toggle.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    toggle.textContent = isOpen ? '✕ Chiudi Menu' : '☰ Apri Menu';
+}
+
+function chiudiMenuMobile() {
+    const sidebar = document.getElementById('admin_sidebar');
+    sidebar?.classList.remove('sidebar-open');
+    aggiornaBottoneMenu();
+}
+
+function toggleSidebarMenu() {
+    const appShell = document.getElementById('view_admin');
+    const sidebar = document.getElementById('admin_sidebar');
+    if (isMobileViewport()) {
+        sidebar?.classList.toggle('sidebar-open');
+    } else if (appShell) {
+        const collapsed = appShell.classList.toggle('sidebar-collapsed');
+        try {
+            localStorage.setItem(SIDEBAR_COLLAPSED_KEY, collapsed ? '1' : '0');
+        } catch {
+            // Ignore storage restrictions
+        }
+    }
+    aggiornaBottoneMenu();
+}
+
+function attivaTab(tabId, { skipRefresh = false } = {}) {
     let titolo = '';
     document.querySelectorAll('.tab-btn').forEach((b) => {
         const isTarget = b.dataset.tab === tabId;
@@ -112,11 +147,15 @@ function attivaTab(tabId) {
     }
     chiudiMenuMobile();
 
+    if (skipRefresh) return;
     if (tabId === 'tab_chat') {
         caricaStoricoChatInterna();
     }
     if (tabId === 'tab_blackboard_crm') {
         caricaBlackboardECrm();
+    }
+    if (tabId === 'tab_hitl' || tabId === 'tab_verbali') {
+        caricaVerbali();
     }
 }
 
@@ -233,7 +272,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('google_connected') === '1') {
         window.history.replaceState({}, document.title, window.location.pathname);
-        if (getToken()) {
+        const session = await checkActiveSession();
+        if (session) {
             mostraVista('view_admin');
             await caricaWorkspaceDipendente();
             showToast('Account Google collegato con successo!', 'ok');
@@ -243,6 +283,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     } else {
         mostraVista('view_client');
+        checkActiveSession().then((s) => {
+            if (s) aggiornaStatoNavbar('view_client');
+        });
     }
 
     const vaiPortaleClienti = () => {
@@ -253,7 +296,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('btn_vista_clienti')?.addEventListener('click', vaiPortaleClienti);
 
     document.getElementById('btn_vista_admin')?.addEventListener('click', async () => {
-        if (getToken()) {
+        const session = await checkActiveSession();
+        if (session) {
             mostraVista('view_admin');
             await caricaWorkspaceDipendente();
         } else {
@@ -273,12 +317,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (toggleBtn) toggleBtn.textContent = showing ? '👁️' : '🙈';
     });
 
-    document.getElementById('btn_mobile_menu')?.addEventListener('click', () => {
-        const sidebar = document.getElementById('admin_sidebar');
-        const btn = document.getElementById('btn_mobile_menu');
-        const open = sidebar?.classList.toggle('sidebar-open');
-        btn?.setAttribute('aria-expanded', open ? 'true' : 'false');
-    });
+    try {
+        if (localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1') {
+            document.getElementById('view_admin')?.classList.add('sidebar-collapsed');
+        }
+    } catch {
+        // Ignore storage restrictions
+    }
+    aggiornaBottoneMenu();
+
+    document.getElementById('btn_mobile_menu')?.addEventListener('click', toggleSidebarMenu);
+    window.addEventListener('resize', aggiornaBottoneMenu);
 
     document.getElementById('btn_collega_google')?.addEventListener('click', collegaGoogle);
 
@@ -300,18 +349,32 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     });
 
-    // Quick shortcut from HITL Bento widget -> opens HITL action queue
-    document.getElementById('btn_goto_verbali')?.addEventListener('click', () => {
-        attivaTab('tab_verbali');
-        cambiaSottoVistaVerbali('sub_verbali_coda');
+    // Quick shortcut from HITL Bento widget -> opens dedicated HITL action queue tab
+    document.getElementById('btn_goto_verbali')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        attivaTab('tab_hitl');
     });
 
-    // Meeting Minutes & HITL subview selectors
+    window.addEventListener('shq:open-hitl', (e) => {
+        const verbaleId = e?.detail?.verbaleId ?? null;
+        attivaTab('tab_hitl', { skipRefresh: verbaleId !== null });
+        if (verbaleId !== null) {
+            const selStato = document.getElementById('filtro_azioni_stato');
+            if (selStato) selStato.value = 'TUTTE';
+            const selOrigine = document.getElementById('filtro_azioni_origine');
+            if (selOrigine) selOrigine.value = 'TUTTE';
+        }
+        renderAzioniVerbali(verbaleId);
+    });
+
+    // Meeting Minutes & dedicated HITL queue filters
     document.getElementById('verbali_subview_select')?.addEventListener('change', (e) => {
         cambiaSottoVistaVerbali(e.target.value);
     });
+    document.getElementById('btn_refresh_hitl')?.addEventListener('click', caricaVerbali);
     document.getElementById('filtro_azioni_stato')?.addEventListener('change', () => renderAzioniVerbali());
     document.getElementById('filtro_azioni_tipo')?.addEventListener('change', () => renderAzioniVerbali());
+    document.getElementById('filtro_azioni_origine')?.addEventListener('change', () => renderAzioniVerbali());
 
     // Company Documents Archive
     document.getElementById('btn_refresh_documenti')?.addEventListener('click', caricaDocumenti);

@@ -254,6 +254,46 @@ def _create_security_tables(cursor: sqlite3.Cursor) -> None:
         )
         """
     )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS refresh_tokens (
+            token_hash TEXT PRIMARY KEY,
+            family_id TEXT NOT NULL,
+            username TEXT NOT NULL,
+            ip_address TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            replaced_by_hash TEXT
+        )
+        """
+    )
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family ON refresh_tokens(family_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(username)")
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS rate_limit_hits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ip TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            hit_ts REAL NOT NULL
+        )
+        """
+    )
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_rate_limit_key_ts ON rate_limit_hits(ip, endpoint, hit_ts)")
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS portal_otp_codes (
+            email TEXT PRIMARY KEY,
+            code_hash TEXT NOT NULL,
+            salt TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 5,
+            expires_at REAL NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
 
 
 def _create_memory_and_crm_tables(cursor: sqlite3.Cursor) -> None:

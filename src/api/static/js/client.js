@@ -5,6 +5,160 @@ const CLIENT_CHAT_SESSION_ID = 'default';
 const CLIENT_EMAIL_STORAGE_KEY = 'shq_client_email';
 let catalogRequestId = 0;
 let clientChatMode = 'auto';
+let verifiedPortalEmail = null;
+let pendingOtpEmail = null;
+
+function aggiornaStatoOtpUI() {
+    const badge = document.getElementById('portal_otp_badge');
+    const btnLogout = document.getElementById('btn_logout_portal_otp');
+    const otpBox = document.getElementById('portal_otp_box');
+    const lookupEl = document.getElementById('client_lookup_email');
+    const currentEmail = (lookupEl?.value || '').trim().toLowerCase();
+    const isMatch = Boolean(verifiedPortalEmail) && (!currentEmail || currentEmail === verifiedPortalEmail);
+
+    if (badge) {
+        if (isMatch) {
+            badge.className = 'badge badge-ok';
+            badge.textContent = `✓ Verificata: ${verifiedPortalEmail}`;
+        } else {
+            badge.className = 'badge badge-warn';
+            badge.textContent = '🔒 Email non verificata';
+        }
+    }
+    if (btnLogout) {
+        btnLogout.classList.toggle('hidden', !verifiedPortalEmail);
+    }
+    if (otpBox && isMatch) {
+        otpBox.classList.add('hidden');
+    }
+}
+
+async function ripristinaSessionePortaleOtp() {
+    try {
+        const res = await apiFetch('/api/v1/portale/auth/session');
+        if (res.verified && res.email) {
+            verifiedPortalEmail = String(res.email).toLowerCase();
+            sincronizzaEmailCampi(verifiedPortalEmail);
+            aggiornaStatoOtpUI();
+            await Promise.allSettled([
+                cercaTicketCliente(verifiedPortalEmail, { silent: true }),
+                caricaStoricoChatCliente(),
+            ]);
+        } else {
+            verifiedPortalEmail = null;
+            aggiornaStatoOtpUI();
+        }
+    } catch {
+        verifiedPortalEmail = null;
+        aggiornaStatoOtpUI();
+    }
+}
+
+async function richiediOtpPortale(emailOverride = null) {
+    const lookupEl = document.getElementById('client_lookup_email');
+    const chatEmailEl = document.getElementById('client_chat_email');
+    const btn = document.getElementById('btn_request_portal_otp');
+    const otpBox = document.getElementById('portal_otp_box');
+    const otpHint = document.getElementById('portal_otp_hint');
+    const otpInput = document.getElementById('portal_otp_code');
+
+    const email = (emailOverride || lookupEl?.value || chatEmailEl?.value || '').trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+        showToast('Inserisci prima un indirizzo email valido.', 'warn');
+        lookupEl?.focus();
+        return;
+    }
+    sincronizzaEmailCampi(email, { forceLookup: true });
+    pendingOtpEmail = email;
+
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Invio...';
+    }
+    try {
+        const res = await apiFetch('/api/v1/portale/auth/request-otp', {
+            method: 'POST',
+            body: JSON.stringify({ email }),
+        });
+        if (otpBox) otpBox.classList.remove('hidden');
+        if (otpHint) {
+            otpHint.textContent = res.dev_otp
+                ? `Codice OTP (ambiente locale): ${res.dev_otp} — inseriscilo sotto per verificare l'email.`
+                : `Abbiamo inviato un codice OTP a 6 cifre a ${email}. Inseriscilo sotto entro 10 minuti.`;
+        }
+        if (otpInput) {
+            otpInput.value = res.dev_otp || '';
+            otpInput.focus();
+        }
+        showToast(res.dev_otp ? `OTP generato: ${res.dev_otp}` : `Codice OTP inviato a ${email}`, 'ok');
+    } catch (err) {
+        showToast(`Errore invio OTP: ${err.message}`, 'err');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'Invia OTP';
+        }
+    }
+}
+
+async function verificaOtpPortale() {
+    const lookupEl = document.getElementById('client_lookup_email');
+    const chatEmailEl = document.getElementById('client_chat_email');
+    const otpInput = document.getElementById('portal_otp_code');
+    const btn = document.getElementById('btn_verify_portal_otp');
+
+    const email = (lookupEl?.value || pendingOtpEmail || chatEmailEl?.value || '').trim().toLowerCase();
+    const code = (otpInput?.value || '').replace(/[\s-]+/g, '');
+    if (!email || !code) {
+        showToast('Inserisci email e codice OTP a 6 cifre.', 'warn');
+        return;
+    }
+
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Verifica...';
+    }
+    try {
+        const res = await apiFetch('/api/v1/portale/auth/verify-otp', {
+            method: 'POST',
+            body: JSON.stringify({ email, code }),
+        });
+        verifiedPortalEmail = res.email || email;
+        pendingOtpEmail = null;
+        if (otpInput) otpInput.value = '';
+        sincronizzaEmailCampi(verifiedPortalEmail, { forceLookup: true, forceChat: true });
+        aggiornaStatoOtpUI();
+        showToast(`Email ${verifiedPortalEmail} verificata con successo!`, 'ok');
+        await Promise.allSettled([
+            cercaTicketCliente(verifiedPortalEmail, { silent: true }),
+            caricaStoricoChatCliente(),
+        ]);
+    } catch (err) {
+        showToast(`Verifica OTP fallita: ${err.message}`, 'err');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = 'Conferma OTP';
+        }
+    }
+}
+
+async function disconnettiSessionePortaleOtp() {
+    try {
+        await apiFetch('/api/v1/portale/auth/logout', { method: 'POST' });
+    } catch {
+        // Ignore
+    }
+    verifiedPortalEmail = null;
+    aggiornaStatoOtpUI();
+    const container = document.getElementById('client_tickets_list');
+    const kpiRow = document.getElementById('client_tickets_kpi');
+    kpiRow?.classList.add('hidden');
+    if (container) {
+        renderMessage(container, 'Sessione email chiusa. Verifica una nuova email tramite OTP.');
+    }
+    showToast('Sessione portale clienti chiusa.', 'info');
+}
 
 function impostaModalitaChatCliente(mode) {
     if (!['auto', 'colloquiale', 'operativa'].includes(mode)) return;
@@ -24,14 +178,14 @@ function salvaEmailCliente(email) {
     }
 }
 
-function sincronizzaEmailCampi(email) {
+function sincronizzaEmailCampi(email, { forceLookup = false, forceChat = false } = {}) {
     const clean = (email || '').trim();
     if (!clean) return;
     salvaEmailCliente(clean);
     const chatEmail = document.getElementById('client_chat_email');
     const lookupEmail = document.getElementById('client_lookup_email');
-    if (chatEmail && !chatEmail.value.trim()) chatEmail.value = clean;
-    if (lookupEmail && !lookupEmail.value.trim()) lookupEmail.value = clean;
+    if (chatEmail && (forceChat || !chatEmail.value.trim())) chatEmail.value = clean;
+    if (lookupEmail && (forceLookup || !lookupEmail.value.trim())) lookupEmail.value = clean;
 }
 
 function renderMessaggioBenvenutoChat(box) {
@@ -166,19 +320,43 @@ export function precompilaRichiestaCliente(testo) {
     }
 }
 
-function appendClientHitlNote(wrap, azioneProposta) {
-    if (!azioneProposta || !azioneProposta.tipo) return;
-    wrap.appendChild(
-        el(
+function appendClientHitlNote(wrap, azioneProposta, azioniDocumento = null) {
+    const lista = Array.isArray(azioniDocumento) && azioniDocumento.length
+        ? azioniDocumento
+        : (azioneProposta && azioneProposta.tipo ? [azioneProposta] : []);
+    if (!lista.length) return;
+
+    lista.forEach((act) => {
+        if (!act || !act.tipo) return;
+        const autoExec = Boolean(act.eseguita_automaticamente || act.stato === 'ESEGUITA');
+        const rischioLiv = act.rischio?.livello || '';
+        const badgeText = autoExec
+            ? `✅ ${act.tipo} eseguita automaticamente${act.codice_riferimento ? ` (${act.codice_riferimento})` : ''}`
+            : `⏳ ${act.tipo} in verifica dal team (HITL #${act.azione_id || '-'}${rischioLiv ? ` · Rischio ${rischioLiv}` : ''})`;
+
+        const verifiche = Array.isArray(act.verifiche) ? act.verifiche.filter(Boolean) : [];
+        const box = el(
             'div',
-            { className: 'msg-hitl-box msg-hitl-ok' },
+            { className: `msg-hitl-box ${autoExec ? 'msg-hitl-ok' : ''}`.trim() },
             el('span', {
-                className: 'badge badge-ok',
-                textContent: `✅ Pratica ${azioneProposta.tipo} inoltrata al team (Conferma HITL #${azioneProposta.azione_id || '-'})`,
+                className: `badge ${autoExec ? 'badge-ok' : 'badge-warn'}`,
+                textContent: badgeText,
             }),
-            el('p', { className: 'msg-hitl-desc text-muted', textContent: azioneProposta.descrizione || '' })
-        )
-    );
+            el('p', {
+                className: 'msg-hitl-desc text-muted',
+                textContent: act.esito || act.descrizione || '',
+            })
+        );
+        if (verifiche.length) {
+            box.appendChild(
+                el('div', {
+                    className: 'small-text text-muted',
+                    textContent: `🛡️ Verifiche: ${verifiche.join(' · ')}`,
+                })
+            );
+        }
+        wrap.appendChild(box);
+    });
 }
 
 /* --- CHAT MULTI-MODALE CLIENTI (STREAMING + COLLOQUIALE) --- */
@@ -265,7 +443,11 @@ export async function caricaStoricoChatCliente() {
     const email = (emailEl?.value || '').trim();
     if (!box || !email || !email.includes('@')) return;
 
-    sincronizzaEmailCampi(email);
+    sincronizzaEmailCampi(email, { forceLookup: true });
+    pendingOtpEmail = email;
+    if (!verifiedPortalEmail || verifiedPortalEmail !== email.toLowerCase()) {
+        return;
+    }
 
     try {
         const res = await apiFetch(
@@ -314,7 +496,8 @@ export async function inviaChatCliente() {
         return;
     }
 
-    sincronizzaEmailCampi(email);
+    sincronizzaEmailCampi(email, { forceLookup: true });
+    pendingOtpEmail = email;
 
     const emptyMsg = box.querySelector('.table-empty');
     if (emptyMsg) emptyMsg.remove();
@@ -384,7 +567,7 @@ export async function inviaChatCliente() {
         live.timeEl.textContent = new Date().toISOString().slice(0, 16).replace('T', ' ');
         renderMarkdownSafe(live.body, res.risposta || streamedText || 'Richiesta elaborata.');
 
-        appendClientHitlNote(live.wrap, res.azione_proposta || null);
+        appendClientHitlNote(live.wrap, res.azione_proposta || null, res.azioni_documento || null);
         if (res.modalita) {
             live.wrap.appendChild(
                 el(
@@ -398,8 +581,19 @@ export async function inviaChatCliente() {
             );
         }
 
-        if (res.azione_proposta?.tipo) {
-            showToast(`Pratica ${res.azione_proposta.tipo} inoltrata al team!`, 'ok');
+        const azioniRes = Array.isArray(res.azioni_documento) && res.azioni_documento.length
+            ? res.azioni_documento
+            : (res.azione_proposta?.tipo ? [res.azione_proposta] : []);
+        if (azioniRes.length) {
+            const nAuto = azioniRes.filter((a) => a.eseguita_automaticamente || a.stato === 'ESEGUITA').length;
+            const nHitl = azioniRes.length - nAuto;
+            if (nAuto && nHitl) {
+                showToast(`${nAuto} azione/i eseguita/e e ${nHitl} inviata/e in verifica HITL.`, 'ok');
+            } else if (nAuto) {
+                showToast(`Richiesta svolta automaticamente (${azioniRes[0].codice_riferimento || azioniRes[0].tipo})!`, 'ok');
+            } else {
+                showToast(`Pratica ${azioniRes[0].tipo} inoltrata al team per verifica HITL!`, 'info');
+            }
             cercaTicketCliente(email, { silent: true });
         }
         box.scrollTop = box.scrollHeight;
@@ -439,7 +633,15 @@ export async function cercaTicketCliente(emailOverride = null, { silent = false 
         return;
     }
 
-    sincronizzaEmailCampi(email);
+    sincronizzaEmailCampi(email, { forceLookup: true });
+    pendingOtpEmail = email;
+    if (!verifiedPortalEmail || verifiedPortalEmail !== email.toLowerCase()) {
+        if (!silent) {
+            showToast('Per proteggere i tuoi dati, verifica prima la tua email con un codice OTP.', 'info');
+            await richiediOtpPortale(email);
+        }
+        return;
+    }
     renderMessage(container, 'Ricerca ticket in corso...', 'text-muted small-text');
     kpiRow?.classList.add('hidden');
 
@@ -498,6 +700,10 @@ export async function cercaTicketCliente(emailOverride = null, { silent = false 
             container.appendChild(item);
         });
     } catch (err) {
+        if (String(err.message || '').toLowerCase().includes('otp')) {
+            verifiedPortalEmail = null;
+            aggiornaStatoOtpUI();
+        }
         renderMessage(container, `Errore ricerca ticket: ${err.message}`, 'text-err small-text');
     }
 }
@@ -549,12 +755,37 @@ export function inizializzaEventiClient() {
         cercaTicketCliente();
     });
 
+    document.getElementById('btn_request_portal_otp')?.addEventListener('click', () => {
+        richiediOtpPortale();
+    });
+
+    document.getElementById('btn_verify_portal_otp')?.addEventListener('click', () => {
+        verificaOtpPortale();
+    });
+
+    document.getElementById('portal_otp_code')?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            verificaOtpPortale();
+        }
+    });
+
+    document.getElementById('btn_logout_portal_otp')?.addEventListener('click', () => {
+        disconnettiSessionePortaleOtp();
+    });
+
+    document.getElementById('client_lookup_email')?.addEventListener('input', () => {
+        aggiornaStatoOtpUI();
+    });
+
     document.getElementById('client_lookup_email')?.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
             e.preventDefault();
             cercaTicketCliente();
         }
     });
+
+    ripristinaSessionePortaleOtp();
 
     document.getElementById('client_chat_email')?.addEventListener('change', () => {
         caricaStoricoChatCliente();

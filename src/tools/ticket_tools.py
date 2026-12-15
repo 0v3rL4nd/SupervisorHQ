@@ -93,10 +93,18 @@ def aggiorna_ticket(
     problema: str | None = None,
     priorita: str | None = None,
     stato: str | None = None,
+    email_cliente: str | None = None,
 ) -> bool:
     """Aggiorna uno o più campi di un ticket esistente."""
     campi = []
     valori = []
+
+    if email_cliente is not None and email_cliente.strip():
+        em = email_cliente.strip().lower()
+        if "@" not in em:
+            raise ValueError("Indirizzo email cliente non valido.")
+        campi.append("email_cliente = ?")
+        valori.append(em)
 
     if problema is not None and problema.strip():
         campi.append("problema = ?")

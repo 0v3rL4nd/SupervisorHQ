@@ -16,7 +16,13 @@ from src.api.schemas import (
 )
 from src.core.auth import CurrentUser
 from src.core.capabilities import require_admin, require_department
-from src.core.db import get_ticket_by_code, lista_tutti_ticket, ottieni_contesto_crm_cliente
+from src.core.config import INTERNAL_EMAIL_DOMAINS
+from src.core.db import (
+    get_ticket_by_code,
+    lista_dipendenti,
+    lista_tutti_ticket,
+    ottieni_contesto_crm_cliente,
+)
 from src.tools.email_tools import invia_email
 from src.tools.ticket_tools import (
     aggiorna_stato_ticket,
@@ -27,6 +33,24 @@ from src.tools.ticket_tools import (
 from src.workflow.blackboard import registra_flusso_su_blackboard
 
 router = APIRouter(prefix="/api/v1/amministrazione/ticket", tags=["Ticket Assistenza Tecnica"])
+
+
+def _is_internal_operator_email(email: str) -> bool:
+    """Return True if `email` belongs to an internal employee or internal company domain."""
+    em = (email or "").strip().lower()
+    if not em or "@" not in em:
+        return True
+    if any(em.endswith(dom) for dom in INTERNAL_EMAIL_DOMAINS):
+        return True
+    try:
+        emp_emails = {
+            str(d.get("email_aziendale") or "").strip().lower()
+            for d in lista_dipendenti()
+            if d.get("email_aziendale")
+        }
+        return em in emp_emails
+    except Exception:
+        return False
 
 
 @router.get("")
@@ -77,7 +101,13 @@ def api_aggiorna_ticket(
     user: CurrentUser = Depends(require_department("Assistenza Tecnica")),
 ):
     try:
-        aggiornato = aggiorna_ticket(codice_ticket, req.problema, req.priorita, req.stato)
+        aggiornato = aggiorna_ticket(
+            codice_ticket,
+            req.problema,
+            req.priorita,
+            req.stato,
+            email_cliente=str(req.email_cliente) if req.email_cliente else None,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if not aggiornato:
@@ -203,10 +233,25 @@ def api_committa_risoluzione_ticket(
     if not ticket:
         raise HTTPException(status_code=404, detail=f"Ticket {codice_ticket} non trovato.")
     try:
+        destinatario = (
+            str(req.email_destinatario).strip().lower()
+            if req.email_destinatario
+            else str(ticket.get("email_cliente") or "").strip().lower()
+        )
         esito_email = "Nessuna email inviata."
         if req.invia_email_cliente and req.risposta_cliente.strip():
+            if _is_internal_operator_email(destinatario):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Invio bloccato: '{destinatario or '(mancante)'}' risulta un indirizzo interno/operatore "
+                        "e non del cliente. Correggi il destinatario prima di inviare la risposta."
+                    ),
+                )
+            if req.email_destinatario and destinatario != str(ticket.get("email_cliente") or "").strip().lower():
+                aggiorna_ticket(codice_ticket, email_cliente=destinatario)
             esito_email = invia_email(
-                destinatario=ticket["email_cliente"],
+                destinatario=destinatario,
                 oggetto=req.oggetto_email.strip() or f"[{codice_ticket}] Aggiornamento assistenza",
                 corpo=req.risposta_cliente.strip(),
                 username=user.username,
@@ -224,9 +269,9 @@ def api_committa_risoluzione_ticket(
         if req.invia_email_cliente and req.risposta_cliente.strip():
             passaggi_commit.append({
                 "agente": "AGENTE_SEGRETERIA",
-                "obiettivo": f"Invio risposta risolutiva a {ticket['email_cliente']}",
+                "obiettivo": f"Invio risposta risolutiva a {destinatario}",
                 "esito": esito_email,
-                "dati": {"destinatario": ticket["email_cliente"]},
+                "dati": {"destinatario": destinatario},
             })
 
         snap = registra_flusso_su_blackboard(
@@ -242,6 +287,8 @@ def api_committa_risoluzione_ticket(
             "task_id": snap["task_id"],
             "delegation_chain": snap["delegation_chain"],
         }
+    except HTTPException:
+        raise
     except PermissionError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:

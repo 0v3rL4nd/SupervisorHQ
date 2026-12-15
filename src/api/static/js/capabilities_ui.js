@@ -59,6 +59,17 @@ export function applicaCapabilitiesUI(caps) {
         badgeContainer.replaceChildren(...badges);
     }
 
+    const chatScopeBadge = document.getElementById('chat_scope_badge');
+    if (chatScopeBadge) {
+        if (currentCaps.is_admin) {
+            chatScopeBadge.textContent = '🎯 Ambito: Globale (Admin)';
+        } else {
+            const reparti = (currentCaps.reparti_attivi || []).filter(Boolean);
+            const scopeLabel = reparti.length ? reparti.join(', ') : (currentCaps.reparto_primario || 'Base');
+            chatScopeBadge.textContent = `🎯 Ambito: ${scopeLabel}`;
+        }
+    }
+
     if (currentCaps.is_admin || allowedModules.has('users_roles_admin')) {
         caricaPannelloAdminUtenti();
     }
