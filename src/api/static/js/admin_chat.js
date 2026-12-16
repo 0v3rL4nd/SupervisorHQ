@@ -166,6 +166,92 @@ function appendHitlBox(msgWrap, azioneProposta) {
     msgWrap.appendChild(hitlBox);
 }
 
+async function applicaConfigPropostaDaChat(configProposta, btnEl, containerEl) {
+    const isDual = Boolean(configProposta.dual_approval_required);
+    let body = {
+        content: configProposta.normalized_yaml,
+        format: 'yaml',
+        conferma_critica: false,
+        motivo_conferma: null,
+    };
+
+    if (isDual) {
+        const motivo = prompt(
+            'CONFIG-AS-CODE CRITICA (DUAL_APPROVAL)\n'
+            + 'La modifica tocca Policy Matrix o utenti Admin.\n'
+            + 'Inserisci una motivazione dettagliata (min. 15 caratteri) per applicare con snapshot di rollback:'
+        );
+        if (motivo === null) return;
+        if (motivo.trim().length < 15) {
+            showToast('Conferma annullata: inserisci una motivazione di almeno 15 caratteri.', 'warn');
+            return;
+        }
+        body.conferma_critica = true;
+        body.motivo_conferma = motivo.trim();
+    }
+
+    btnEl.disabled = true;
+    btnEl.textContent = 'Applicazione Config...';
+    try {
+        const res = await apiFetch(
+            '/api/v1/amministrazione/config/import',
+            { method: 'POST', body: JSON.stringify(body) },
+            true
+        );
+        btnEl.remove();
+        const snapId = res.dati?.snapshot_id ?? '—';
+        containerEl.appendChild(
+            el('span', {
+                className: 'badge badge-ok',
+                textContent: `✅ Configurazione applicata (Snapshot rollback #${snapId})`,
+            })
+        );
+        showToast(`Configurazione applicata! Snapshot #${snapId} salvato.`, 'ok');
+        window.dispatchEvent(new CustomEvent('shq:refresh-config'));
+    } catch (err) {
+        if (handleAdminError(err)) return;
+        btnEl.disabled = false;
+        btnEl.textContent = isDual ? '🔐 Riprova Doppia Conferma & Applica' : 'Riprova Applica Config';
+        showToast(`Errore Config-as-Code: ${err.message}`, 'err');
+    }
+}
+
+function appendConfigPropostaBox(msgWrap, configProposta) {
+    if (!configProposta || !configProposta.normalized_yaml) return;
+    const isDual = Boolean(configProposta.dual_approval_required);
+    const sections = (configProposta.touched_sections || []).join(', ') || 'config';
+    const actionsRow = el('div', { className: 'toolbar-inline' });
+    const btnApply = el('button', {
+        type: 'button',
+        className: `btn btn-sm ${isDual ? 'btn-danger' : 'btn-primary'}`,
+        textContent: isDual
+            ? '🔐 Doppia Conferma & Applica Config'
+            : '✅ Applica Configurazione (con Snapshot)',
+        onClick: () => applicaConfigPropostaDaChat(configProposta, btnApply, actionsRow),
+    });
+    actionsRow.appendChild(btnApply);
+
+    const cfgBox = el(
+        'div',
+        { className: 'msg-hitl-box' },
+        el(
+            'div',
+            { className: 'msg-hitl-head' },
+            el('strong', { className: 'small-text', textContent: `⚙️ Config-as-Code (${sections})` }),
+            el('span', {
+                className: `badge ${isDual ? 'badge-err' : 'badge-ok'}`,
+                textContent: isDual ? 'DUAL APPROVAL' : 'SNAPSHOT PRONTO',
+            })
+        ),
+        el('p', {
+            className: 'msg-hitl-desc',
+            textContent: `Origine interpretata: ${configProposta.detected_mode || 'auto'}. Validazione RBAC e Security Floor superata.`,
+        }),
+        actionsRow
+    );
+    msgWrap.appendChild(cfgBox);
+}
+
 function appendMetaRow(msgWrap, { modalita = null, agenti = [], iterazioniPeer = 0, crmUsato = false, latencyMs = null }) {
     if (!modalita && !agenti.length && iterazioniPeer <= 0 && !crmUsato && latencyMs === null) return;
     const metaRow = el('div', { className: 'msg-meta-row' });
@@ -393,6 +479,7 @@ export async function inviaChatInterna(testoOverride = null, modeOverride = null
         }
         appendCitazioniRow(live.msgWrap, res.citazioni || []);
         appendHitlBox(live.msgWrap, res.azione_proposta || null);
+        appendConfigPropostaBox(live.msgWrap, res.config_proposta || null);
         appendMetaRow(live.msgWrap, {
             modalita: res.modalita || modalita,
             agenti: res.agenti_coinvolti || [],

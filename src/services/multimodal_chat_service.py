@@ -47,6 +47,12 @@ from src.core.security import (
     validate_chat_attachment_magic_bytes,
 )
 from src.core.security.risk_scoring import _current_invoice_threshold
+from src.services.config_as_code_service import (
+    ConfigPayloadTooLargeError,
+    ConfigSecurityError,
+    ConfigValidationError,
+    preview_config_input,
+)
 from src.tools.billing_tools import (
     crea_nuova_fattura,
     ottieni_tutte_le_fatture,
@@ -109,6 +115,44 @@ _PEER_COLLAB_KEYWORDS = (
 )
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+_CONFIG_CHAT_EXTS = (".yaml", ".yml", ".json", ".conf", ".cfg", ".ini")
+_CONFIG_CHAT_INTENT_RE = re.compile(
+    r"(?:"
+    r"config[\s-]*as[\s-]*code|"
+    r"(?:applica|importa|carica|aggiorna|modifica)\s+(?:la\s+|questa\s+)?configurazion\w*|"
+    r"(?:aggiungi|inserisci|aggiorna|modifica)\s+(?:al\s+|nel\s+)?catalogo|"
+    r"(?:aggiorna|modifica|imposta|cambia)\s+(?:la\s+|le\s+)?(?:policy|regol\w*\s+policy|soglia\s+(?:di\s+)?[a-z_]+|autonomia)|"
+    r"\b(?:auto_execute|single_approval|dual_approval)\b|"
+    r"(?:promuovi|assegna\s+ruolo|imposta\s+(?:il\s+)?ruolo)\s+[a-z0-9._-]+"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _detect_config_as_code_chat_intent(domanda: str, nome_file: str | None, testo_file: str) -> tuple[bool, str, str]:
+    """
+    Detect whether an internal chat message or attached text/config file intends a Config-as-Code change.
+    Returns `(is_config_intent, raw_text_to_parse, fmt)`.
+    """
+    fname_low = (nome_file or "").strip().lower()
+    if fname_low.endswith((".yaml", ".yml")):
+        return True, testo_file, "yaml"
+    if fname_low.endswith(".json"):
+        return True, testo_file, "json"
+    if fname_low.endswith((".conf", ".cfg", ".ini")):
+        return True, testo_file, "auto"
+
+    if testo_file and _CONFIG_CHAT_INTENT_RE.search(domanda or ""):
+        return True, testo_file, "auto"
+
+    if testo_file and re.search(r"^(?:catalogo|policy_rules|utenti|metadata)\s*:", testo_file.strip(), re.MULTILINE):
+        return True, testo_file, "yaml"
+
+    if domanda and _CONFIG_CHAT_INTENT_RE.search(domanda):
+        return True, domanda, "auto"
+
+    return False, "", "auto"
 
 
 class PropostaAzioneChat(BaseModel):
@@ -918,6 +962,136 @@ def stream_chat_dipendente(
 
     storico = ottieni_storico_chat_interna(username=user.username, session_id=session_id, limite=10)
     testo_utente_log = f"[📎 {nome_file}] {domanda_clean}".strip() if nome_file else domanda_clean
+
+    # ------------------------------------------------------------------
+    # PATH 0: CONFIG-AS-CODE FROM CHAT (Plain Text or Any Text/YAML/JSON File)
+    # ------------------------------------------------------------------
+    is_cfg_intent, cfg_raw_text, cfg_fmt = _detect_config_as_code_chat_intent(
+        domanda_clean,
+        nome_file,
+        testo_file if tipo_allegato == "document" else "",
+    )
+    if is_cfg_intent and cfg_raw_text.strip():
+        yield {
+            "event": "status",
+            "data": {"step": "config_as_code", "label": "⚙️ Analisi e validazione Config-as-Code (RBAC + Security Floor)..."},
+        }
+        try:
+            anteprima = preview_config_input(
+                cfg_raw_text,
+                actor=user,
+                fmt=cfg_fmt,
+            )
+            diff = anteprima["diff"]
+            diff_parts: list[str] = []
+            if diff["catalogo_changes"]:
+                diff_parts.append(f"- **Catalogo:** {', '.join(diff['catalogo_changes'])}")
+            if diff["policy_changes"]:
+                diff_parts.append(f"- **Policy Matrix:** {', '.join(diff['policy_changes'])}")
+            if diff["user_changes"]:
+                diff_parts.append(f"- **Utenti/Ruoli:** {', '.join(diff['user_changes'])}")
+            if not diff_parts:
+                diff_parts.append("- Nessuna differenza rispetto allo stato attuale.")
+
+            dual_note = (
+                "\n\n🔐 **Attenzione:** la modifica tocca `policy_rules` o utenti `admin`, "
+                "quindi richiede **DUAL_APPROVAL** motivata (min. 15 caratteri) prima dell'applicazione."
+                if anteprima["dual_approval_required"]
+                else "\n\n💾 Prima dell'applicazione verrà salvato automaticamente uno **snapshot SQLite** per rollback."
+            )
+            risposta_cfg = (
+                f"⚙️ **Anteprima Config-as-Code verificata** (`modalità: {anteprima['detected_mode']}`)\n\n"
+                f"**Modifiche rilevate nel tuo ambito autorizzato ({', '.join(anteprima['allowed_sections'])}):**\n"
+                + "\n".join(diff_parts)
+                + "\n\n```yaml\n"
+                + anteprima["normalized_yaml"].strip()
+                + "\n```"
+                + dual_note
+                + "\n\nUsa il pulsante qui sotto per confermare e applicare la configurazione."
+            )
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            salva_messaggio_chat_interna(
+                username=user.username,
+                ruolo_msg="user",
+                contenuto=testo_utente_log,
+                session_id=session_id,
+            )
+            salva_messaggio_chat_interna(
+                username=user.username,
+                ruolo_msg="assistant",
+                contenuto=risposta_cfg,
+                session_id=session_id,
+                agenti_coinvolti=["AGENTE_CONFIG"],
+                latency_ms=latency_ms,
+            )
+            yield {"event": "token", "data": {"delta": risposta_cfg}}
+            yield {
+                "event": "final",
+                "data": {
+                    "status": "ok",
+                    "risposta": risposta_cfg,
+                    "modalita": "operativa",
+                    "allegato_letto": nome_file,
+                    "allegato_tipo": tipo_allegato,
+                    "azione_proposta": None,
+                    "config_proposta": anteprima,
+                    "agenti_coinvolti": ["AGENTE_CONFIG"],
+                    "iterazioni_peer": 0,
+                    "contesto_crm_usato": False,
+                    "citazioni": [],
+                    "latency_ms": latency_ms,
+                    "dlp_redacted": False,
+                },
+            }
+            return
+        except (ConfigSecurityError, ConfigPayloadTooLargeError, ConfigValidationError) as exc:
+            is_sec = isinstance(exc, (ConfigSecurityError, ConfigPayloadTooLargeError))
+            badge_titolo = (
+                "🛡️ **Config-as-Code BLOCCATO dai controlli di sicurezza**"
+                if is_sec
+                else "⚠️ **Config-as-Code non valido**"
+            )
+            risposta_blocco = (
+                f"{badge_titolo}\n\n"
+                f"{exc}\n\n"
+                "Nessuna modifica è stata applicata al database."
+            )
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            salva_messaggio_chat_interna(
+                username=user.username,
+                ruolo_msg="user",
+                contenuto=testo_utente_log,
+                session_id=session_id,
+            )
+            salva_messaggio_chat_interna(
+                username=user.username,
+                ruolo_msg="assistant",
+                contenuto=risposta_blocco,
+                session_id=session_id,
+                agenti_coinvolti=["AGENTE_CONFIG", "SECURITY_GUARD"],
+                latency_ms=latency_ms,
+            )
+            yield {"event": "token", "data": {"delta": risposta_blocco}}
+            yield {
+                "event": "final",
+                "data": {
+                    "status": "ok",
+                    "risposta": risposta_blocco,
+                    "modalita": "operativa",
+                    "allegato_letto": nome_file,
+                    "allegato_tipo": tipo_allegato,
+                    "azione_proposta": None,
+                    "config_proposta": None,
+                    "agenti_coinvolti": ["AGENTE_CONFIG", "SECURITY_GUARD"],
+                    "iterazioni_peer": 0,
+                    "contesto_crm_usato": False,
+                    "citazioni": [],
+                    "latency_ms": latency_ms,
+                    "dlp_redacted": False,
+                    "config_bloccata": True,
+                },
+            }
+            return
 
     citazioni: list[dict[str, Any]] = []
     agenti_coinvolti: list[str] = ["SUPERVISOR"]

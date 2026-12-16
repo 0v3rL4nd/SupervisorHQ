@@ -11,6 +11,7 @@ import {
     ripristinaPolicyDefault,
 } from './admin_policy.js';
 import { caricaSessioniSoc } from './admin_soc_sessions.js';
+import { inizializzaPannelliConfigAsCode } from './admin_config.js';
 
 export function applicaCapabilitiesUI(caps) {
     const currentCaps = setCurrentCaps(caps);
@@ -79,6 +80,7 @@ export function applicaCapabilitiesUI(caps) {
     if (currentCaps.is_admin || allowedModules.has('security_sessions')) {
         caricaSessioniSoc();
     }
+    inizializzaPannelliConfigAsCode();
 }
 
 export {

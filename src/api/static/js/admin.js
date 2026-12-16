@@ -24,6 +24,8 @@ import {
     renderAzioniVerbali,
 } from './admin_minutes.js';
 import { caricaAuditSicurezza, esportaAuditSicurezza } from './admin_security.js';
+import { caricaPannelloAdminUtenti, caricaPolicyMatrix } from './capabilities_ui.js';
+import { inizializzaPannelliConfigAsCode } from './admin_config.js';
 
 export async function caricaTuttiDatiAdmin() {
     const tasks = [verificaStatoGoogle()];
@@ -59,6 +61,16 @@ window.addEventListener('shq:refresh-after-hitl', async () => {
         isModuloAbilitato('fatture') ? caricaFatture() : Promise.resolve(),
         isModuloAbilitato('security_siem') ? caricaAuditSicurezza() : Promise.resolve(),
     ]);
+});
+
+window.addEventListener('shq:refresh-config', async () => {
+    await Promise.allSettled([
+        isModuloAbilitato('catalogo') ? caricaCatalogoAdmin() : Promise.resolve(),
+        isModuloAbilitato('policy_view') ? caricaPolicyMatrix() : Promise.resolve(),
+        isModuloAbilitato('users_roles_admin') ? caricaPannelloAdminUtenti() : Promise.resolve(),
+        isModuloAbilitato('security_siem') ? caricaAuditSicurezza() : Promise.resolve(),
+    ]);
+    inizializzaPannelliConfigAsCode();
 });
 
 export {

@@ -167,6 +167,7 @@ class ApprovaAzioneVerbaleRequest(BaseModel):
 class ConfigImportRequest(BaseModel):
     content: str
     format: str = "auto"
+    target_section: str | None = None
     conferma_critica: bool = False
     motivo_conferma: str | None = None
 
@@ -174,6 +175,7 @@ class ConfigImportRequest(BaseModel):
 class ConfigRemoteSyncRequest(BaseModel):
     url: str
     format: str = "auto"
+    target_section: str | None = None
     conferma_critica: bool = False
     motivo_conferma: str | None = None
 

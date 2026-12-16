@@ -115,8 +115,8 @@ DEPARTMENT_CATALOG: dict[str, dict] = {
         "label": "Commerciale & Vendite",
         "modules": ["catalogo", "documenti", "inbox", "preventivi", "verbali", "chat_ai"],
         "widgets": ["pipeline_commerciale", "preventivi_recenti", "top_soluzioni"],
-        "tools_operatore": ["leggi_catalogo", "calcola_preventivo", "bozza_email"],
-        "tools_manager": ["leggi_catalogo", "calcola_preventivo", "bozza_email", "gestisci_catalogo", "approva_invio_email", "genera_licenze", "carica_documento"],
+        "tools_operatore": ["leggi_catalogo", "calcola_preventivo", "bozza_email", "config_catalogo_import"],
+        "tools_manager": ["leggi_catalogo", "calcola_preventivo", "bozza_email", "gestisci_catalogo", "config_catalogo_import", "approva_invio_email", "genera_licenze", "carica_documento"],
     },
     "Assistenza Tecnica": {
         "label": "Assistenza Tecnica",
@@ -137,14 +137,23 @@ DEPARTMENT_CATALOG: dict[str, dict] = {
         "modules": ["security_siem", "documenti", "security_alerts", "security_sessions", "policy_view", "kb", "verbali", "chat_ai"],
         "widgets": ["blocchi_firewall", "incidenti_dlp", "account_bloccati", "coda_dual_approval"],
         "tools_operatore": ["leggi_audit", "export_audit", "leggi_policy_matrix"],
-        "tools_manager": ["leggi_audit", "export_audit", "leggi_policy_matrix", "revoca_sessione", "sblocca_account", "carica_documento"],
+        "tools_manager": ["leggi_audit", "export_audit", "leggi_policy_matrix", "config_policy_import", "revoca_sessione", "sblocca_account", "carica_documento"],
     },
 }
 
 ADMIN_EXTRA = {
     "modules": ["admin_panel", "policy_editor", "users_roles_admin", "documenti", "verbali"],
     "widgets": ["panoramica_aziendale", "stato_sicurezza_live"],
-    "tools": ["modifica_policy_matrix", "gestisci_utenti_ruoli", "approva_dual_approval", "elimina_record", "carica_documento"],
+    "tools": [
+        "modifica_policy_matrix",
+        "gestisci_utenti_ruoli",
+        "approva_dual_approval",
+        "elimina_record",
+        "carica_documento",
+        "config_catalogo_import",
+        "config_policy_import",
+        "config_users_import",
+    ],
 }
 
 

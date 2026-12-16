@@ -532,6 +532,9 @@
                         <tbody id="tbody_catalogo"></tbody>
                     </table>
                 </div>
+
+                <!-- CONFIG-AS-CODE CATALOGO (VISIBILE SOLO A REPARTO COMMERCIALE & ADMIN) -->
+                <div class="upload-zone spacing-top-md config-as-code-panel" data-tool="config_catalogo_import" data-config-section="catalogo"></div>
             </div>
 
             <!-- TAB ARCHIVIO DOCUMENTI AZIENDALI -->
@@ -720,11 +723,11 @@
                 <div id="chat_box" class="chat-box" aria-live="polite"></div>
                 <div id="chat_file_chip" class="file-chip-bar hidden"></div>
                 <div class="chat-composer">
-                    <label for="chat_file_input" class="btn btn-sm file-attach-btn" title="Allega documento o immagine (PDF, DOCX, TXT, MD, PNG, JPG, WEBP)">
+                    <label for="chat_file_input" class="btn btn-sm file-attach-btn" title="Allega documento, file di testo/config (YAML, JSON, TXT, MD, PDF, DOCX) o immagine">
                         📎 <span>Allega</span>
                     </label>
-                    <input type="file" id="chat_file_input" accept=".pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp" class="sr-only">
-                    <input type="text" id="chat_input" placeholder="Chiacchiera liberamente, fai una domanda operativa o allega un file/immagine...">
+                    <input type="file" id="chat_file_input" accept=".pdf,.docx,.txt,.md,.csv,.yaml,.yml,.json,.conf,.cfg,.ini,.png,.jpg,.jpeg,.webp" class="sr-only">
+                    <input type="text" id="chat_input" placeholder="Chiacchiera, chiedi modifiche di configurazione in testo semplice o allega un file/immagine...">
                     <button id="btn_send_chat" class="btn btn-primary btn-shrink" type="button">Invia</button>
                 </div>
             </div>
@@ -855,6 +858,9 @@
                     <h2>Pannello Admin — Gestione Utenti e Ruoli Multipli</h2>
                 </div>
                 <div id="admin-users-container" class="table-wrap"></div>
+
+                <!-- CONFIG-AS-CODE UTENTI & RUOLI (VISIBILE SOLO AD ADMIN) -->
+                <div class="upload-zone spacing-top-md config-as-code-panel" data-tool="config_users_import" data-config-section="utenti"></div>
             </div>
 
             <!-- TAB POLICY MATRIX (SOLA LETTURA SOC / EDITABILE ADMIN) -->
@@ -871,6 +877,9 @@
                     </div>
                 </div>
                 <div id="policy-matrix-container" class="table-wrap"></div>
+
+                <!-- CONFIG-AS-CODE POLICY MATRIX (VISIBILE SOLO A MANAGER SICUREZZA / CISO & ADMIN) -->
+                <div class="upload-zone spacing-top-md config-as-code-panel" data-tool="config_policy_import" data-config-section="policy_rules"></div>
             </div>
 
             <!-- TAB SOC: SESSIONI JWT ATTIVE & ACCOUNT LOCKOUT -->
@@ -921,6 +930,6 @@
     <!-- TOAST NOTIFICATIONS -->
     <div id="toast_container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
-    <script type="module" src="/static/js/main.js?v=20261215d"></script>
+    <script type="module" src="/static/js/main.js?v=20261216a"></script>
 </body>
 </html>

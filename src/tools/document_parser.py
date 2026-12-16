@@ -41,7 +41,9 @@ def estrai_testo_da_bytes(
                     paragrafi.append(" | ".join(celle))
         return "\n".join(paragrafi).strip()
 
-    if ext in {".txt", ".md", ""}:
+    if ext in {".txt", ".md", ".csv", ".yaml", ".yml", ".json", ".conf", ".cfg", ".ini", ".log", ""}:
         return bytes(contenuto).decode("utf-8", errors="replace").strip()
 
-    raise ValueError(f"Formato file non supportato: '{ext}'. Usa PDF, DOCX, TXT o MD.")
+    raise ValueError(
+        f"Formato file non supportato: '{ext}'. Usa PDF, DOCX, TXT, MD, CSV, YAML, JSON o file di testo."
+    )

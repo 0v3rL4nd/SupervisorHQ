@@ -8,6 +8,7 @@ from src.core.db.security_repo import registra_evento_sicurezza
 
 MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 ALLOWED_UPLOAD_EXTENSIONS = frozenset({".pdf", ".docx", ".txt", ".md", ".csv"})
+ALLOWED_CHAT_TEXT_EXTENSIONS = frozenset({".yaml", ".yml", ".json", ".conf", ".cfg", ".ini", ".log"})
 ALLOWED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 IMAGE_MIME_BY_EXT: dict[str, str] = {
     ".png": "image/png",
@@ -120,6 +121,26 @@ def validate_chat_attachment_magic_bytes(content: bytes, filename: str) -> tuple
             clean_name,
         )
         return ok, reason, ""
+
+    if ext in ALLOWED_CHAT_TEXT_EXTENSIONS:
+        if b"\x00" in content[:4096] or content.lstrip().startswith(b"#!"):
+            ok, reason = _reject_upload(
+                "BINARY_IN_TEXT_REJECTED",
+                "Rilevato contenuto binario o script eseguibile in un file testuale di configurazione.",
+                clean_name,
+            )
+            return ok, reason, ""
+        try:
+            content.decode("utf-8")
+        except UnicodeDecodeError:
+            ok, reason = _reject_upload(
+                "INVALID_UTF8",
+                "Codifica UTF-8 non valida per il file di configurazione.",
+                clean_name,
+                risk_level="MEDIO",
+            )
+            return ok, reason, ""
+        return True, "File testuale/configurazione valido.", "document"
 
     ok, reason = validate_upload_magic_bytes(content, filename)
     return ok, reason, ("document" if ok else "")

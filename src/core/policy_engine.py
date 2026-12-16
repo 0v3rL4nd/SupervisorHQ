@@ -161,16 +161,16 @@ POLICY_MATRIX: Dict[str, ToolPolicyRule] = {
     ),
     "config_as_code_apply": ToolPolicyRule(
         tool_name="config_as_code_apply",
-        allowed_roles={"admin"},
+        allowed_roles={"admin", "manager", "operatore"},
         allowed_agents={"ConfigAsCode", "AGENTE_CONFIG", "Supervisor", "SUPERVISOR", "Sicurezza", "AGENTE_SICUREZZA"},
-        allowed_departments={"Direzione", "Sicurezza"},
+        allowed_departments={"Direzione", "Sicurezza", "Commerciale"},
         base_autonomy=AutonomyLevel.SINGLE_APPROVAL,
     ),
     "config_as_code_rollback": ToolPolicyRule(
         tool_name="config_as_code_rollback",
-        allowed_roles={"admin"},
+        allowed_roles={"admin", "manager"},
         allowed_agents={"ConfigAsCode", "AGENTE_CONFIG", "Supervisor", "SUPERVISOR", "Sicurezza", "AGENTE_SICUREZZA"},
-        allowed_departments={"Direzione", "Sicurezza"},
+        allowed_departments={"Direzione", "Sicurezza", "Commerciale"},
         base_autonomy=AutonomyLevel.DUAL_APPROVAL,
     ),
     "compliance_check": ToolPolicyRule(
